@@ -26,7 +26,7 @@ import {
 import { ShieldLogo } from '../components/ShieldLogo';
 import { SpiderDecor } from '../components/SpiderDecor';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { formatClockWib, formatRelativeTimeId } from '../lib/validation';
+import { buildShieldPath, formatClockWib, formatRelativeTimeId } from '../lib/validation';
 
 interface OwnerPageProps {
   onNavigate: (path: string) => void;
@@ -290,7 +290,7 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
   };
 
   const handleCopyShieldLink = async (code: string) => {
-    const url = `${window.location.origin}/d/${code}`;
+    const url = `${window.location.origin}${buildShieldPath(code)}`;
     try {
       await navigator.clipboard.writeText(url);
     } catch {
@@ -607,7 +607,7 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
                 ) : (
                   <ul className="divide-y divide-slate-100 max-h-[560px] overflow-y-auto pr-1">
                     {activities.map((item) => {
-                      const shieldUrl = `${window.location.origin}/d/${item.code}`;
+                      const shieldUrl = `${window.location.origin}${buildShieldPath(item.code)}`;
                       const isCopied = copiedCode === item.code;
                       return (
                         <li key={item.id} className="py-4 space-y-1.5">
@@ -635,7 +635,7 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
                           <div className="flex items-center justify-between gap-2 pt-0.5">
                             <button
                               type="button"
-                              onClick={() => onNavigate(`/d/${item.code}`)}
+                              onClick={() => onNavigate(buildShieldPath(item.code))}
                               className="font-mono text-xs sm:text-[13px] font-semibold text-[#1D4ED8] hover:underline truncate text-left cursor-pointer"
                             >
                               {shieldUrl}

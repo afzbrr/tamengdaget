@@ -45,6 +45,7 @@ interface StoredPinHash {
 
 let claimedFallbackPinHash: StoredPinHash | null = null;
 const usedRedirectNonces = new Map<string, number>();
+const usedMetaNonces = new Map<string, number>();
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 
 const CODE_REGEX = /^[a-zA-Z0-9_-]{6,16}$/;
@@ -88,6 +89,11 @@ function sweepExpired(): void {
   if (usedRedirectNonces.size > 500) {
     for (const [nonce, exp] of usedRedirectNonces.entries()) {
       if (now > exp) usedRedirectNonces.delete(nonce);
+    }
+  }
+  if (usedMetaNonces.size > 1000) {
+    for (const [nonce, exp] of usedMetaNonces.entries()) {
+      if (now > exp) usedMetaNonces.delete(nonce);
     }
   }
   if (rateLimitMap.size > 1000) {
@@ -227,9 +233,15 @@ function unsealTextAesGcm(envelope: string): string | null {
   }
 }
 
-function signMetaToken(ipHash: string, uaBot: boolean, serverTimeMs: number): string {
+function signMetaToken(
+  ipHash: string,
+  uaBot: boolean,
+  serverTimeMs: number,
+  nonce: string,
+  serverDidHash: string,
+): string {
   const payload = Buffer.from(
-    JSON.stringify({ ipHash, uaBot, serverTimeMs }),
+    JSON.stringify({ ipHash, uaBot, serverTimeMs, nonce, serverDidHash }),
     'utf8',
   ).toString('base64url');
   const sig = crypto
@@ -241,7 +253,13 @@ function signMetaToken(ipHash: string, uaBot: boolean, serverTimeMs: number): st
 
 function verifyMetaToken(
   token: unknown,
-): { ipHash: string; uaBot: boolean; serverTimeMs: number } | null {
+): {
+  ipHash: string;
+  uaBot: boolean;
+  serverTimeMs: number;
+  nonce: string;
+  serverDidHash: string;
+} | null {
   if (typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -262,7 +280,11 @@ function verifyMetaToken(
       typeof parsed.ipHash !== 'string' ||
       !HASH_REGEX.test(parsed.ipHash) ||
       typeof parsed.uaBot !== 'boolean' ||
-      typeof parsed.serverTimeMs !== 'number'
+      typeof parsed.serverTimeMs !== 'number' ||
+      typeof parsed.nonce !== 'string' ||
+      parsed.nonce.length < 12 ||
+      typeof parsed.serverDidHash !== 'string' ||
+      !HASH_REGEX.test(parsed.serverDidHash)
     ) {
       return null;
     }
@@ -279,6 +301,30 @@ function getHeader(req: IncomingMessage, name: string): string {
   const value = req.headers[name.toLowerCase()];
   if (Array.isArray(value)) return value.join(', ').trim();
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function parseCookieHeader(req: IncomingMessage, name: string): string {
+  const raw = getHeader(req, 'cookie');
+  if (!raw) return '';
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = raw.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]*)`));
+  if (!match) return '';
+  try {
+    return decodeURIComponent(match[1]).trim();
+  } catch {
+    return match[1].trim();
+  }
+}
+
+function isSecureRequest(req: IncomingMessage): boolean {
+  const proto = getHeader(req, 'x-forwarded-proto').toLowerCase();
+  if (proto.includes('https')) return true;
+  const host = getHeader(req, 'host').toLowerCase();
+  return !host.startsWith('localhost') && !host.startsWith('127.0.0.1');
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
 }
 
 function getClientIp(req: IncomingMessage): string {
@@ -473,9 +519,22 @@ export default async function handler(
       sendJson(res, 429, { error: 'Terlalu banyak permintaan. Coba sebentar lagi.' });
       return;
     }
+
+    // Issue or preserve an HttpOnly device cookie so clearing localStorage doesn't reset identity
+    let rawDid = parseCookieHeader(req, 'td_did');
+    if (!rawDid || rawDid.length < 24 || rawDid.length > 96) {
+      rawDid = crypto.randomBytes(24).toString('base64url');
+      const secureFlag = isSecureRequest(req) ? '; Secure' : '';
+      res.setHeader(
+        'Set-Cookie',
+        `td_did=${encodeURIComponent(rawDid)}; HttpOnly; Path=/; Max-Age=31536000; SameSite=Lax${secureFlag}`,
+      );
+    }
+    const serverDidHash = hmacHex(IP_HASH_SALT, `did:${rawDid}`);
     const uaBot = isLikelyBotRequest(req);
     const serverTimeMs = Date.now();
-    const metaToken = signMetaToken(ipHash, uaBot, serverTimeMs);
+    const metaNonce = crypto.randomBytes(12).toString('base64url');
+    const metaToken = signMetaToken(ipHash, uaBot, serverTimeMs, metaNonce, serverDidHash);
     sendJson(res, 200, { ipHash, serverTimeMs, metaToken });
     return;
   }
@@ -500,13 +559,25 @@ export default async function handler(
     return;
   }
 
-  // 3. POST /api/issue-redirect (stateless 10-second AES-256-GCM redirect token)
+  // 3. POST /api/issue-redirect (stateless 10-second AES-256-GCM redirect token + strict anti-bot)
   if (routePath === '/api/issue-redirect' && method === 'POST') {
     const reqIpHash = hmacHex(IP_HASH_SALT, getClientIp(req));
-    if (!checkRateLimit(`issue:${reqIpHash}`, 40, 60_000)) {
+    if (!checkRateLimit(`issue:${reqIpHash}`, 30, 60_000)) {
       sendJson(res, 429, { error: 'Permintaan tidak dapat diproses saat ini.' });
       return;
     }
+
+    const secFetchSite = getHeader(req, 'sec-fetch-site').toLowerCase();
+    if (secFetchSite && secFetchSite !== 'same-origin') {
+      sendJson(res, 403, { error: 'Akses lintas situs tidak diizinkan.' });
+      return;
+    }
+
+    if (isLikelyBotRequest(req)) {
+      sendJson(res, 403, { error: 'Akses otomatis tidak diizinkan.' });
+      return;
+    }
+
     const body = await readJsonBody(req);
     const { code, sealedUrl, deviceHash, metaToken, botSignals } = body;
     if (
@@ -527,12 +598,37 @@ export default async function handler(
       return;
     }
 
+    // Reject replayed metaToken nonces
+    if (usedMetaNonces.has(verifiedMeta.nonce)) {
+      sendJson(res, 403, { error: 'Token verifikasi sudah digunakan.' });
+      return;
+    }
+
+    // Server-side clock enforcement: blocks bots claiming instantly upon notification arrival
+    const serverDwellMs = Date.now() - verifiedMeta.serverTimeMs;
+    if (serverDwellMs < 1800) {
+      sendJson(res, 403, { error: 'Harap tunggu amplop terbuka terlebih dahulu.' });
+      return;
+    }
+
+    // Check HttpOnly cookie matches when browser sent one
+    const rawDid = parseCookieHeader(req, 'td_did');
+    const currentDidHash = rawDid ? hmacHex(IP_HASH_SALT, `did:${rawDid}`) : '';
+    if (currentDidHash && currentDidHash !== verifiedMeta.serverDidHash) {
+      sendJson(res, 403, { error: 'Sesi perangkat tidak cocok.' });
+      return;
+    }
+
     const signals = (botSignals && typeof botSignals === 'object'
       ? botSignals
       : {}) as Record<string, unknown>;
     const clientIsTrusted = signals.isTrusted === true;
     const webdriverFlag = signals.webdriver === true;
     const headlessFlag = signals.headless === true;
+    const pageVisible = signals.pageVisible === true;
+    const honeypotTriggered = signals.honeypotTriggered === true;
+    const pointerInsideButton = signals.pointerInsideButton === true;
+    const hasPointerCoords = signals.hasPointerCoords === true;
     const dwellMs = typeof signals.dwellMs === 'number' ? signals.dwellMs : 0;
 
     if (
@@ -540,7 +636,11 @@ export default async function handler(
       webdriverFlag ||
       headlessFlag ||
       !clientIsTrusted ||
-      dwellMs < 80
+      !pageVisible ||
+      honeypotTriggered ||
+      !pointerInsideButton ||
+      !hasPointerCoords ||
+      dwellMs < 1800
     ) {
       sendJson(res, 403, { error: 'Akses otomatis tidak diizinkan.' });
       return;
@@ -553,12 +653,19 @@ export default async function handler(
       return;
     }
 
+    // Burn metaToken nonce so it cannot be replayed
+    usedMetaNonces.set(verifiedMeta.nonce, Date.now() + 30 * 60_000);
+
+    const uaHash = sha256Hex(getHeader(req, 'user-agent'));
     const nonce = crypto.randomBytes(12).toString('base64url');
     const tokenPayload = JSON.stringify({
       u: safeUrl,
       e: Date.now() + 10_000,
       n: nonce,
       c: code,
+      ua: uaHash,
+      ip: reqIpHash,
+      dd: currentDidHash || verifiedMeta.serverDidHash,
     });
     const token = sealTextAesGcm(tokenPayload);
 
@@ -569,8 +676,17 @@ export default async function handler(
     return;
   }
 
-  // 4. GET /r/:token (stateless decryption across Vercel instances + 10s expiry + nonce reuse guard)
+  // 4. GET /r/:token (stateless decryption across Vercel instances + 10s expiry + UA/IP/cookie binding + nonce guard)
   if (routePath.startsWith('/r/') && method === 'GET') {
+    if (isLikelyBotRequest(req)) {
+      sendHtml(
+        res,
+        410,
+        renderExpiredTokenHtml('AKSES DITOLAK', 'Link ini hanya dapat dibuka dari browser perangkat asli.'),
+      );
+      return;
+    }
+
     const token = routePath.slice(3);
     if (!token || token.length < 32 || token.length > 2048) {
       sendHtml(
@@ -597,7 +713,7 @@ export default async function handler(
       return;
     }
 
-    let parsed: { u?: unknown; e?: unknown; n?: unknown };
+    let parsed: { u?: unknown; e?: unknown; n?: unknown; ua?: unknown; ip?: unknown; dd?: unknown };
     try {
       parsed = JSON.parse(decrypted);
     } catch {
@@ -620,6 +736,28 @@ export default async function handler(
         renderExpiredTokenHtml(
           'LINK SUDAH HANGUS',
           'Token sekali pakai sudah digunakan atau melewati batas 10 detik.',
+        ),
+      );
+      return;
+    }
+
+    // Bind redirect token to the same browser UA and IP/device cookie (prevents forwarding /r/:token to bots)
+    const reqUaHash = sha256Hex(getHeader(req, 'user-agent'));
+    const reqIpHash = hmacHex(IP_HASH_SALT, getClientIp(req));
+    const rawDid = parseCookieHeader(req, 'td_did');
+    const reqDidHash = rawDid ? hmacHex(IP_HASH_SALT, `did:${rawDid}`) : '';
+
+    const uaMatches = typeof parsed.ua === 'string' && parsed.ua === reqUaHash;
+    const ipMatches = typeof parsed.ip === 'string' && parsed.ip === reqIpHash;
+    const didMatches = Boolean(reqDidHash && typeof parsed.dd === 'string' && parsed.dd === reqDidHash);
+
+    if (!uaMatches || (!ipMatches && !didMatches)) {
+      sendHtml(
+        res,
+        410,
+        renderExpiredTokenHtml(
+          'LINK SUDAH HANGUS',
+          'Token pengalihan hanya berlaku pada perangkat yang menekan CLAIM.',
         ),
       );
       return;

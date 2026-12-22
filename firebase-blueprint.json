@@ -10,7 +10,7 @@
           "minLength": 6,
           "maxLength": 16,
           "pattern": "^[a-zA-Z0-9_-]+$",
-          "description": "Unique short identifier for the shield link (/d/{code})."
+          "description": "Unique sequential or legacy identifier for the shield link (/danakaget/{code})."
         },
         "totalSlots": {
           "type": "integer",
@@ -46,6 +46,13 @@
           "maxLength": 64,
           "pattern": "^[a-f0-9]+$",
           "description": "Server-salted HMAC-SHA256 hash of requester IP recorded atomically during the latest claim transaction."
+        },
+        "lastHwHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 deterministic hardware/device signature recorded atomically during the latest claim transaction."
         },
         "createdAt": {
           "type": "string",
@@ -155,6 +162,13 @@
           "pattern": "^[a-f0-9]+$",
           "description": "Server-salted HMAC-SHA256 hash of requester IP address."
         },
+        "hwHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 deterministic hardware/device signature."
+        },
         "claimedAt": {
           "type": "string",
           "format": "date-time",
@@ -162,6 +176,47 @@
         }
       },
       "required": ["code", "deviceHash", "ipHash", "claimedAt"]
+    },
+    "DagetHwClaim": {
+      "title": "DagetHwClaim",
+      "description": "Immutable claim receipt keyed by deterministic hardware/device hash to enforce strict 1 phone = 1 claim even across incognito or cleared localStorage.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 16,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Parent daget code."
+        },
+        "deviceHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 hash of the claiming device."
+        },
+        "ipHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "Server-salted HMAC-SHA256 hash of requester IP address."
+        },
+        "hwHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 deterministic hardware/device signature."
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this device hardware hash claimed the daget."
+        }
+      },
+      "required": ["code", "deviceHash", "ipHash", "hwHash", "claimedAt"]
     },
     "OwnerActivity": {
       "title": "OwnerActivity",
@@ -228,6 +283,23 @@
         }
       },
       "required": ["resetAtMs", "updatedAt"]
+    },
+    "DagetCounter": {
+      "title": "DagetCounter",
+      "description": "Monotonic sequential counter stored at /owner_settings/daget_counter generating daget01, daget02, etc.",
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "description": "Sequential integer counter incremented strictly by +1 per created daget."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest sequential increment."
+        }
+      },
+      "required": ["count", "updatedAt"]
     }
   },
   "firestore": {
@@ -247,13 +319,17 @@
       "schema": { "$ref": "#/entities/DagetIpClaim" },
       "description": "Immutable per-IP-hash claim receipts enforced atomically alongside slot decrements."
     },
+    "/dagets/{code}/hw_claims/{hwHash}": {
+      "schema": { "$ref": "#/entities/DagetHwClaim" },
+      "description": "Immutable per-hardware-signature claim receipts enforced atomically alongside slot decrements."
+    },
     "/owner_activity/{code}": {
       "schema": { "$ref": "#/entities/OwnerActivity" },
       "description": "Owner-only activity feed and leaderboard data source. Write-once atomically with /dagets/{code}."
     },
     "/owner_settings/{docId}": {
       "schema": { "$ref": "#/entities/OwnerSettings" },
-      "description": "Owner-only settings document (docId must be 'leaderboard') controlling leaderboard reset."
+      "description": "Settings documents ('leaderboard' for reset epoch, 'daget_counter' for sequential daget01 numbering)."
     }
   }
 }

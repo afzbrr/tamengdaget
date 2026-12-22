@@ -7,7 +7,9 @@ import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   collectSilentBotSignals,
   computeDeviceHash,
+  computeHardwareHash,
   hasLocalClaim,
+  hasLocalClaimDeep,
   markLocalClaim,
 } from '../lib/fingerprint';
 import { formatCountdown, isValidCode } from '../lib/validation';
@@ -53,10 +55,16 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
   const [isRedirecting, setIsRedirecting] = useState(false);
   const [isBlocked, setIsBlocked] = useState(false);
   const [claimError, setClaimError] = useState('');
+  const [shieldWaitLeft, setShieldWaitLeft] = useState(2);
 
   const mountTimeRef = useRef(Date.now());
   const deviceHashRef = useRef<string | null>(null);
+  const hwHashRef = useRef<string | null>(null);
   const metaRef = useRef<MetaPayload | null>(null);
+  const metaReceivedAtRef = useRef<number>(0);
+  const pointerDownAtRef = useRef<number>(0);
+  const honeypotTriggeredRef = useRef(false);
+  const claimBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Strict anti-copy, anti-contextmenu, and anti-shortcut guards
   useEffect(() => {
@@ -99,6 +107,18 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
     return () => window.clearInterval(timer);
   }, [clockOffsetMs]);
 
+  // Brief 2-second shield readiness countdown to block instant notification auto-claim bots
+  useEffect(() => {
+    mountTimeRef.current = Date.now();
+    setShieldWaitLeft(2);
+    const t1 = window.setTimeout(() => setShieldWaitLeft(1), 1000);
+    const t2 = window.setTimeout(() => setShieldWaitLeft(0), 2050);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [code]);
+
   // Real-time slot & expiry listener (NEVER fetches encrypted vault or original URL)
   useEffect(() => {
     if (!isValidCode(code)) {
@@ -129,25 +149,34 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
     return unsubscribe;
   }, [code]);
 
-  // Silent background device fingerprint + server IP-hash check
+  // Silent background device + hardware fingerprint + server IP-hash check
   useEffect(() => {
     if (!isValidCode(code)) return;
     let cancelled = false;
 
     const preloadIdentity = async () => {
       try {
-        const [deviceHash, metaRes] = await Promise.all([
+        const [deepClaimed, deviceHash, hwHash, metaRes] = await Promise.all([
+          hasLocalClaimDeep(code),
           computeDeviceHash(),
-          fetch('/api/client-meta', { cache: 'no-store' }),
+          computeHardwareHash(),
+          fetch('/api/client-meta', { cache: 'no-store', credentials: 'same-origin' }),
         ]);
 
         if (cancelled) return;
         deviceHashRef.current = deviceHash;
+        hwHashRef.current = hwHash;
+
+        if (deepClaimed) {
+          setAlreadyClaimed(true);
+          return;
+        }
 
         if (metaRes.ok) {
           const meta = (await metaRes.json()) as MetaPayload;
           if (!cancelled && meta && typeof meta.ipHash === 'string') {
             metaRef.current = meta;
+            metaReceivedAtRef.current = Date.now();
             if (typeof meta.serverTimeMs === 'number') {
               const offset = meta.serverTimeMs - Date.now();
               setClockOffsetMs(offset);
@@ -156,14 +185,10 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           }
         }
 
-        // Check Firestore silently if this device or IP hash has already claimed
-        if (hasLocalClaim(code)) {
-          if (!cancelled) setAlreadyClaimed(true);
-          return;
-        }
-
+        // Check ALL 3 Firestore guards silently (device token hash, hardware hash, IP hash)
         const checks: Promise<boolean>[] = [
           getDoc(doc(db, 'dagets', code, 'claims', deviceHash)).then((s) => s.exists()),
+          getDoc(doc(db, 'dagets', code, 'hw_claims', hwHash)).then((s) => s.exists()),
         ];
         if (metaRef.current?.ipHash) {
           checks.push(
@@ -211,64 +236,150 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
   }
 
   const handleClaimClick = async (event: MouseEvent<HTMLButtonElement>) => {
-    if (isClaiming || viewState !== 'active' || !daget) return;
+    if (isClaiming || viewState !== 'active' || !daget || shieldWaitLeft > 0) return;
     setClaimError('');
     setIsClaiming(true);
 
     try {
-      // 1. Invisible browser humanity check (zero captcha, zero PIN)
-      const botSignals = collectSilentBotSignals(event.nativeEvent.isTrusted, mountTimeRef.current);
-      if (botSignals.webdriver || botSignals.headless || !botSignals.isTrusted) {
+      // 1. Verify genuine physical interaction inside the button bounding rect
+      const rect = claimBtnRef.current?.getBoundingClientRect();
+      const hasPointerCoords =
+        typeof event.clientX === 'number' &&
+        typeof event.clientY === 'number' &&
+        (event.clientX > 0 || event.clientY > 0);
+      const pointerInsideButton = Boolean(
+        rect &&
+          hasPointerCoords &&
+          event.clientX >= rect.left - 4 &&
+          event.clientX <= rect.right + 4 &&
+          event.clientY >= rect.top - 4 &&
+          event.clientY <= rect.bottom + 4,
+      );
+      const pressDurationMs =
+        pointerDownAtRef.current > 0 ? Math.max(0, Date.now() - pointerDownAtRef.current) : 0;
+
+      // 2. Invisible browser humanity check (zero captcha, zero PIN)
+      const botSignals = collectSilentBotSignals(event.nativeEvent.isTrusted, mountTimeRef.current, {
+        pointerInsideButton,
+        hasPointerCoords,
+        pressDurationMs,
+        honeypotTriggered: honeypotTriggeredRef.current,
+      });
+      if (
+        botSignals.webdriver ||
+        botSignals.headless ||
+        !botSignals.isTrusted ||
+        !botSignals.pageVisible ||
+        botSignals.honeypotTriggered ||
+        !botSignals.pointerInsideButton ||
+        !botSignals.hasPointerCoords ||
+        botSignals.dwellMs < 1800
+      ) {
         setIsBlocked(true);
         return;
       }
 
-      // 2. Ensure device fingerprint hash & server-signed IP hash token are ready
+      // 3. Ensure device token hash, hardware hash, and server-signed metaToken are ready
       let deviceHash = deviceHashRef.current;
-      if (!deviceHash) {
-        deviceHash = await computeDeviceHash();
+      let hwHash = hwHashRef.current;
+      if (!deviceHash || !hwHash) {
+        [deviceHash, hwHash] = await Promise.all([computeDeviceHash(), computeHardwareHash()]);
         deviceHashRef.current = deviceHash;
+        hwHashRef.current = hwHash;
       }
 
       let meta = metaRef.current;
       if (!meta) {
-        const metaRes = await fetch('/api/client-meta', { cache: 'no-store' });
+        const metaRes = await fetch('/api/client-meta', {
+          cache: 'no-store',
+          credentials: 'same-origin',
+        });
         if (!metaRes.ok) {
           setClaimError('Koneksi sedang sibuk. Coba tekan tombol CLAIM DAGET lagi.');
           return;
         }
         meta = (await metaRes.json()) as MetaPayload;
         metaRef.current = meta;
+        setClaimError('Sedang menyiapkan pengaman. Tekan CLAIM DAGET sekali lagi.');
+        return;
       }
 
       const ipHash = meta.ipHash;
 
-      // 3. Atomic Firestore transaction: verify slot/expiry/duplicate, decrement slot, record device + IP hash
-      type TxResult =
-        | { status: 'ok'; sealedUrl: string }
-        | { status: 'claimed' | 'empty' | 'expired' };
+      // 4. Exchange sealed verification via server AFTER ensuring the device hasn't claimed yet.
+      // Check read-only pre-flight first so bots failing server checks NEVER burn a real winner slot!
+      const [preClaim, preIp, preHw, preVault] = await Promise.all([
+        getDoc(doc(db, 'dagets', code, 'claims', deviceHash)),
+        getDoc(doc(db, 'dagets', code, 'ip_claims', ipHash)),
+        getDoc(doc(db, 'dagets', code, 'hw_claims', hwHash)),
+        getDoc(doc(db, 'dagets', code, 'vault', 'target')),
+      ]);
 
+      if (preClaim.exists() || preIp.exists() || preHw.exists()) {
+        markLocalClaim(code);
+        setAlreadyClaimed(true);
+        return;
+      }
+
+      const preSealedUrl = String(preVault.data()?.sealedUrl || '');
+      if (!preSealedUrl) {
+        setClaimError('Link tujuan tidak dapat dibuka saat ini.');
+        return;
+      }
+
+      // Absorb rare slow-4G timing drift so legitimate users smoothly pass the server 1.8s dwell check
+      const elapsedSinceMeta = metaReceivedAtRef.current > 0 ? Date.now() - metaReceivedAtRef.current : 0;
+      if (elapsedSinceMeta < 1900) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1900 - elapsedSinceMeta));
+      }
+
+      // 5. Server anti-bot gate BEFORE consuming a Firestore slot
+      const redirectRes = await fetch('/api/issue-redirect', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code,
+          sealedUrl: preSealedUrl,
+          deviceHash,
+          metaToken: meta.metaToken,
+          botSignals,
+        }),
+      });
+
+      const redirectData = await redirectRes.json().catch(() => ({}));
+      if (!redirectRes.ok || typeof redirectData.redirectPath !== 'string') {
+        if (redirectRes.status === 403 && typeof redirectData.error === 'string' && redirectData.error.includes('tunggu')) {
+          setClaimError(redirectData.error);
+          return;
+        }
+        setIsBlocked(true);
+        return;
+      }
+
+      // 6. Atomic Firestore transaction: verify slot/expiry & ALL 3 duplicate guards (device + IP + hardware)
+      type TxResult = { status: 'ok' | 'claimed' | 'empty' | 'expired' };
       let txResult: TxResult;
 
       try {
         txResult = await runTransaction(db, async (tx): Promise<TxResult> => {
           const dagetRef = doc(db, 'dagets', code);
-          const vaultRef = doc(db, 'dagets', code, 'vault', 'target');
           const claimRef = doc(db, 'dagets', code, 'claims', deviceHash!);
           const ipClaimRef = doc(db, 'dagets', code, 'ip_claims', ipHash);
+          const hwClaimRef = doc(db, 'dagets', code, 'hw_claims', hwHash!);
 
-          const [dagetSnap, claimSnap, ipClaimSnap, vaultSnap] = await Promise.all([
+          const [dagetSnap, claimSnap, ipClaimSnap, hwClaimSnap] = await Promise.all([
             tx.get(dagetRef),
             tx.get(claimRef),
             tx.get(ipClaimRef),
-            tx.get(vaultRef),
+            tx.get(hwClaimRef),
           ]);
 
-          if (!dagetSnap.exists() || !vaultSnap.exists()) {
+          if (!dagetSnap.exists()) {
             return { status: 'empty' };
           }
 
-          if (claimSnap.exists() || ipClaimSnap.exists()) {
+          if (claimSnap.exists() || ipClaimSnap.exists() || hwClaimSnap.exists()) {
             return { status: 'claimed' };
           }
 
@@ -282,13 +393,13 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           }
 
           const nextSlots = current.remainingSlots - 1;
-          const encryptedTarget = String(vaultSnap.data()?.sealedUrl || '');
 
           tx.update(dagetRef, {
             remainingSlots: nextSlots,
             status: nextSlots === 0 ? 'empty' : 'active',
             lastClaimId: deviceHash,
             lastIpHash: ipHash,
+            lastHwHash: hwHash,
             updatedAt: serverTimestamp(),
           });
 
@@ -296,6 +407,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
             code,
             deviceHash,
             ipHash,
+            hwHash,
             claimedAt: serverTimestamp(),
           });
 
@@ -303,10 +415,19 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
             code,
             deviceHash,
             ipHash,
+            hwHash,
             claimedAt: serverTimestamp(),
           });
 
-          return { status: 'ok', sealedUrl: encryptedTarget };
+          tx.set(hwClaimRef, {
+            code,
+            deviceHash,
+            ipHash,
+            hwHash,
+            claimedAt: serverTimestamp(),
+          });
+
+          return { status: 'ok' };
         });
       } catch (txErr) {
         const message = txErr instanceof Error ? txErr.message : '';
@@ -327,35 +448,8 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
         return;
       }
 
-      const sealedUrl = txResult.sealedUrl;
-      if (!sealedUrl) {
-        setClaimError('Link tujuan tidak dapat dibuka saat ini.');
-        return;
-      }
-
-      // 4. Mark claimed locally immediately so reopening blocks duplicate claims
+      // 7. Mark claimed across localStorage + cookie + IndexedDB immediately
       markLocalClaim(code);
-
-      // 5. Exchange sealed payload for a single-use 10-second redirect token (original URL never sent to client)
-      const redirectRes = await fetch('/api/issue-redirect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          code,
-          sealedUrl,
-          deviceHash,
-          metaToken: meta.metaToken,
-          botSignals,
-        }),
-      });
-
-      const redirectData = await redirectRes.json().catch(() => ({}));
-      if (!redirectRes.ok || typeof redirectData.redirectPath !== 'string') {
-        setAlreadyClaimed(true);
-        setIsBlocked(true);
-        return;
-      }
-
       setIsRedirecting(true);
       setAlreadyClaimed(true);
       window.location.assign(redirectData.redirectPath);
@@ -535,14 +629,36 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
                 </p>
               )}
 
-              {/* Single large thumb-friendly CLAIM button */}
+              {/* Invisible honeypot trap for blind DOM auto-click bots */}
               <button
                 type="button"
-                onClick={handleClaimClick}
-                disabled={isClaiming}
-                className="w-full min-h-[62px] px-6 rounded-2xl bg-[#DC2626] hover:bg-[#B91C1C] active:scale-[0.98] disabled:opacity-75 text-white font-display font-black text-xl tracking-wide shadow-[0_16px_32px_-12px_rgba(220,38,38,0.6)] transition-all cursor-pointer"
+                aria-hidden="true"
+                tabIndex={-1}
+                onClick={() => {
+                  honeypotTriggeredRef.current = true;
+                  setIsBlocked(true);
+                }}
+                className="sr-only pointer-events-auto"
               >
-                {isClaiming ? 'MEMPROSES...' : 'CLAIM DAGET'}
+                Claim DANA Kaget Cepat
+              </button>
+
+              {/* Single large thumb-friendly CLAIM button */}
+              <button
+                ref={claimBtnRef}
+                type="button"
+                onPointerDown={() => {
+                  pointerDownAtRef.current = Date.now();
+                }}
+                onClick={handleClaimClick}
+                disabled={isClaiming || shieldWaitLeft > 0}
+                className="w-full min-h-[62px] px-6 rounded-2xl bg-[#DC2626] hover:bg-[#B91C1C] active:scale-[0.98] disabled:bg-slate-300 disabled:text-slate-600 disabled:shadow-none text-white font-display font-black text-xl tracking-wide shadow-[0_16px_32px_-12px_rgba(220,38,38,0.6)] transition-all cursor-pointer disabled:cursor-not-allowed tabular-nums"
+              >
+                {isClaiming
+                  ? 'MEMPROSES...'
+                  : shieldWaitLeft > 0
+                    ? `MENYIAPKAN AMPLOP (${shieldWaitLeft}d)...`
+                    : 'CLAIM DAGET'}
               </button>
             </div>
           )}

@@ -5,7 +5,7 @@ import { CreatorPage } from './pages/CreatorPage';
 import { OwnerPage } from './pages/OwnerPage';
 
 function extractClaimCode(pathname: string): string | null {
-  const match = pathname.match(/^\/d\/([^/]+)\/?$/);
+  const match = pathname.match(/^\/(?:danakaget|d)\/([^/]+)\/?$/);
   if (!match) return null;
   try {
     return decodeURIComponent(match[1]);

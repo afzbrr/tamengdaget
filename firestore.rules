@@ -72,6 +72,15 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidDagetCounter(data) {
+      return data.keys().hasAll(['count', 'updatedAt'])
+        && data.keys().hasOnly(['count', 'updatedAt'])
+        && data.count is int
+        && data.count >= 1
+        && data.count <= 1000000000
+        && data.updatedAt is timestamp;
+    }
+
     function isValidDaget(data, code) {
       return data.keys().hasAll([
           'code',
@@ -91,6 +100,7 @@ service cloud.firestore {
           'status',
           'lastClaimId',
           'lastIpHash',
+          'lastHwHash',
           'createdAt',
           'updatedAt'
         ])
@@ -113,6 +123,7 @@ service cloud.firestore {
         && data.createdAt is timestamp
         && (!('lastClaimId' in data) || isValidHash(data.lastClaimId))
         && (!('lastIpHash' in data) || isValidHash(data.lastIpHash))
+        && (!('lastHwHash' in data) || isValidHash(data.lastHwHash))
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
@@ -130,23 +141,37 @@ service cloud.firestore {
 
     function isValidClaim(data, code, deviceHash) {
       return data.keys().hasAll(['code', 'deviceHash', 'ipHash', 'claimedAt'])
-        && data.keys().hasOnly(['code', 'deviceHash', 'ipHash', 'claimedAt'])
+        && data.keys().hasOnly(['code', 'deviceHash', 'ipHash', 'hwHash', 'claimedAt'])
         && data.code is string
         && data.code == code
         && isValidHash(data.deviceHash)
         && data.deviceHash == deviceHash
         && isValidHash(data.ipHash)
+        && (!('hwHash' in data) || isValidHash(data.hwHash))
         && data.claimedAt is timestamp;
     }
 
     function isValidIpClaim(data, code, ipHash) {
       return data.keys().hasAll(['code', 'deviceHash', 'ipHash', 'claimedAt'])
-        && data.keys().hasOnly(['code', 'deviceHash', 'ipHash', 'claimedAt'])
+        && data.keys().hasOnly(['code', 'deviceHash', 'ipHash', 'hwHash', 'claimedAt'])
         && data.code is string
         && data.code == code
         && isValidHash(data.deviceHash)
         && isValidHash(data.ipHash)
         && data.ipHash == ipHash
+        && (!('hwHash' in data) || isValidHash(data.hwHash))
+        && data.claimedAt is timestamp;
+    }
+
+    function isValidHwClaim(data, code, hwHash) {
+      return data.keys().hasAll(['code', 'deviceHash', 'ipHash', 'hwHash', 'claimedAt'])
+        && data.keys().hasOnly(['code', 'deviceHash', 'ipHash', 'hwHash', 'claimedAt'])
+        && data.code is string
+        && data.code == code
+        && isValidHash(data.deviceHash)
+        && isValidHash(data.ipHash)
+        && isValidHash(data.hwHash)
+        && data.hwHash == hwHash
         && data.claimedAt is timestamp;
     }
 
@@ -159,6 +184,7 @@ service cloud.firestore {
             'status',
             'lastClaimId',
             'lastIpHash',
+            'lastHwHash',
             'updatedAt'
           ])
         && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -166,6 +192,7 @@ service cloud.firestore {
             'status',
             'lastClaimId',
             'lastIpHash',
+            'lastHwHash',
             'updatedAt'
           ])
         && incoming().code == existing().code
@@ -181,10 +208,13 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && isValidHash(incoming().lastClaimId)
         && isValidHash(incoming().lastIpHash)
+        && isValidHash(incoming().lastHwHash)
         && !exists(/databases/$(database)/documents/dagets/$(code)/claims/$(incoming().lastClaimId))
         && existsAfter(/databases/$(database)/documents/dagets/$(code)/claims/$(incoming().lastClaimId))
         && !exists(/databases/$(database)/documents/dagets/$(code)/ip_claims/$(incoming().lastIpHash))
-        && existsAfter(/databases/$(database)/documents/dagets/$(code)/ip_claims/$(incoming().lastIpHash));
+        && existsAfter(/databases/$(database)/documents/dagets/$(code)/ip_claims/$(incoming().lastIpHash))
+        && !exists(/databases/$(database)/documents/dagets/$(code)/hw_claims/$(incoming().lastHwHash))
+        && existsAfter(/databases/$(database)/documents/dagets/$(code)/hw_claims/$(incoming().lastHwHash));
     }
 
     match /dagets/{code} {
@@ -242,7 +272,8 @@ service cloud.firestore {
           && getAfter(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots
              == get(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots - 1
           && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastClaimId == deviceHash
-          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastIpHash == incoming().ipHash;
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastIpHash == incoming().ipHash
+          && (!('hwHash' in incoming()) || getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastHwHash == incoming().hwHash);
 
         allow update, delete: if false;
       }
@@ -259,7 +290,26 @@ service cloud.firestore {
           && getAfter(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots
              == get(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots - 1
           && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastIpHash == ipHash
-          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastClaimId == incoming().deviceHash;
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastClaimId == incoming().deviceHash
+          && (!('hwHash' in incoming()) || getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastHwHash == incoming().hwHash);
+
+        allow update, delete: if false;
+      }
+
+      match /hw_claims/{hwHash} {
+        allow get: if isValidCode(code) && isValidHash(hwHash);
+        allow list: if false;
+
+        allow create: if isValidCode(code)
+          && isValidHash(hwHash)
+          && isValidHwClaim(incoming(), code, hwHash)
+          && incoming().claimedAt == request.time
+          && exists(/databases/$(database)/documents/dagets/$(code))
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots
+             == get(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots - 1
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastHwHash == hwHash
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastClaimId == incoming().deviceHash
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastIpHash == incoming().ipHash;
 
         allow update, delete: if false;
       }
@@ -281,17 +331,33 @@ service cloud.firestore {
     }
 
     match /owner_settings/{docId} {
-      allow get: if docId == 'leaderboard';
+      allow get: if docId == 'leaderboard' || docId == 'daget_counter';
       allow list: if false;
 
-      allow create: if docId == 'leaderboard'
-        && isValidOwnerSettings(incoming())
-        && incoming().updatedAt == request.time;
+      allow create: if (
+          docId == 'leaderboard'
+          && isValidOwnerSettings(incoming())
+          && incoming().updatedAt == request.time
+        ) || (
+          docId == 'daget_counter'
+          && isValidDagetCounter(incoming())
+          && incoming().count == 1
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/dagets/daget01)
+        );
 
-      allow update: if docId == 'leaderboard'
-        && isValidOwnerSettings(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['resetAtMs', 'updatedAt'])
-        && incoming().updatedAt == request.time;
+      allow update: if (
+          docId == 'leaderboard'
+          && isValidOwnerSettings(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['resetAtMs', 'updatedAt'])
+          && incoming().updatedAt == request.time
+        ) || (
+          docId == 'daget_counter'
+          && isValidDagetCounter(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['count', 'updatedAt'])
+          && incoming().count == existing().count + 1
+          && incoming().updatedAt == request.time
+        );
 
       allow delete: if false;
     }

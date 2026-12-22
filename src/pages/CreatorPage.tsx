@@ -1,14 +1,15 @@
 import { useState, type FormEvent } from 'react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { ArrowLeft, Check, ClipboardPaste, Copy, Crown, ExternalLink, ShieldCheck } from 'lucide-react';
 import { ShieldLogo } from '../components/ShieldLogo';
 import { SpiderDecor } from '../components/SpiderDecor';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   buildShareText,
+  buildShieldPath,
   CREATOR_NAME_MAX_LEN,
   DURATION_OPTIONS,
-  generateShieldCode,
+  formatSequentialDagetCode,
   isValidCreatorName,
   MAX_SLOTS,
   MIN_SLOTS,
@@ -118,43 +119,62 @@ export function CreatorPage({ onNavigate }: CreatorPageProps) {
       const baseTimeMs = typeof metaData.serverTimeMs === 'number' ? metaData.serverTimeMs : Date.now();
       const expiresAtMs = baseTimeMs + durationMinutes * 60_000;
 
-      // 2. Generate unique short shield code and write metadata, encrypted vault, and owner activity atomically
-      const code = generateShieldCode(8);
+      // 2. Atomically allocate sequential code (daget01, daget02, ...) and write metadata, encrypted vault, and owner activity
       const creatorKey = normalizeCreatorKey(cleanName);
-      const dagetRef = doc(db, 'dagets', code);
-      const vaultRef = doc(db, 'dagets', code, 'vault', 'target');
-      const activityRef = doc(db, 'owner_activity', code);
+      const counterRef = doc(db, 'owner_settings', 'daget_counter');
+      let code = 'daget01';
 
       try {
-        const batch = writeBatch(db);
-        batch.set(dagetRef, {
-          code,
-          totalSlots: parsedSlots,
-          remainingSlots: parsedSlots,
-          durationMinutes,
-          expiresAtMs,
-          status: 'active',
-          createdAt: serverTimestamp(),
+        code = await runTransaction(db, async (tx) => {
+          const counterSnap = await tx.get(counterRef);
+          const currentCount = counterSnap.exists() ? Number(counterSnap.data()?.count || 0) : 0;
+          const nextNum = Number.isInteger(currentCount) && currentCount >= 0 ? currentCount + 1 : 1;
+          const nextCode = formatSequentialDagetCode(nextNum);
+
+          const dagetRef = doc(db, 'dagets', nextCode);
+          const vaultRef = doc(db, 'dagets', nextCode, 'vault', 'target');
+          const activityRef = doc(db, 'owner_activity', nextCode);
+
+          tx.set(dagetRef, {
+            code: nextCode,
+            totalSlots: parsedSlots,
+            remainingSlots: parsedSlots,
+            durationMinutes,
+            expiresAtMs,
+            status: 'active',
+            createdAt: serverTimestamp(),
+          });
+          tx.set(vaultRef, {
+            code: nextCode,
+            sealedUrl: sealData.sealedUrl,
+            createdAt: serverTimestamp(),
+          });
+          tx.set(activityRef, {
+            code: nextCode,
+            creatorName: cleanName,
+            creatorKey,
+            totalSlots: parsedSlots,
+            durationMinutes,
+            createdAt: serverTimestamp(),
+          });
+          if (counterSnap.exists()) {
+            tx.update(counterRef, {
+              count: nextNum,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            tx.set(counterRef, {
+              count: nextNum,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          return nextCode;
         });
-        batch.set(vaultRef, {
-          code,
-          sealedUrl: sealData.sealedUrl,
-          createdAt: serverTimestamp(),
-        });
-        batch.set(activityRef, {
-          code,
-          creatorName: cleanName,
-          creatorKey,
-          totalSlots: parsedSlots,
-          durationMinutes,
-          createdAt: serverTimestamp(),
-        });
-        await batch.commit();
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `dagets/${code}`);
+        handleFirestoreError(err, OperationType.WRITE, 'owner_settings/daget_counter');
       }
 
-      const shieldUrl = `${window.location.origin}/d/${code}`;
+      const shieldUrl = `${window.location.origin}${buildShieldPath(code)}`;
       setCreated({
         code,
         shieldUrl,
@@ -458,7 +478,7 @@ export function CreatorPage({ onNavigate }: CreatorPageProps) {
                 <div className="pt-2 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <button
                     type="button"
-                    onClick={() => onNavigate(`/d/${created.code}`)}
+                    onClick={() => onNavigate(buildShieldPath(created.code))}
                     className="min-h-[48px] px-4 rounded-2xl border border-slate-200 hover:border-[#0B1B3D] text-[#0B1B3D] text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
                     <ExternalLink className="w-4 h-4" aria-hidden="true" />

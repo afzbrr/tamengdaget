@@ -88,6 +88,15 @@ export function isValidDanaKagetUrl(raw: string): boolean {
   return normalizeDanaKagetUrl(raw) !== null;
 }
 
+export function formatSequentialDagetCode(sequenceNumber: number): string {
+  const safeNum = Math.max(1, Math.floor(sequenceNumber));
+  return `daget${String(safeNum).padStart(2, '0')}`;
+}
+
+export function buildShieldPath(code: string): string {
+  return `/danakaget/${code}`;
+}
+
 export function generateShieldCode(length = 8): string {
   const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
   const bytes = new Uint8Array(length);
