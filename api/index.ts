@@ -239,9 +239,10 @@ function signMetaToken(
   serverTimeMs: number,
   nonce: string,
   serverDidHash: string,
+  uaHash: string,
 ): string {
   const payload = Buffer.from(
-    JSON.stringify({ ipHash, uaBot, serverTimeMs, nonce, serverDidHash }),
+    JSON.stringify({ ipHash, uaBot, serverTimeMs, nonce, serverDidHash, uaHash }),
     'utf8',
   ).toString('base64url');
   const sig = crypto
@@ -259,6 +260,7 @@ function verifyMetaToken(
   serverTimeMs: number;
   nonce: string;
   serverDidHash: string;
+  uaHash: string;
 } | null {
   if (typeof token !== 'string') return null;
   const parts = token.split('.');
@@ -284,7 +286,9 @@ function verifyMetaToken(
       typeof parsed.nonce !== 'string' ||
       parsed.nonce.length < 12 ||
       typeof parsed.serverDidHash !== 'string' ||
-      !HASH_REGEX.test(parsed.serverDidHash)
+      !HASH_REGEX.test(parsed.serverDidHash) ||
+      typeof parsed.uaHash !== 'string' ||
+      !HASH_REGEX.test(parsed.uaHash)
     ) {
       return null;
     }
@@ -328,10 +332,12 @@ function sha256Hex(value: string): string {
 }
 
 function getClientIp(req: IncomingMessage): string {
-  const forwarded = getHeader(req, 'x-forwarded-for');
-  if (forwarded) return forwarded.split(',')[0].trim();
+  const vercelForwarded = getHeader(req, 'x-vercel-forwarded-for');
+  if (vercelForwarded) return vercelForwarded.split(',')[0].trim();
   const realIp = getHeader(req, 'x-real-ip');
   if (realIp) return realIp;
+  const forwarded = getHeader(req, 'x-forwarded-for');
+  if (forwarded) return forwarded.split(',')[0].trim();
   return req.socket?.remoteAddress || 'unknown';
 }
 
@@ -544,10 +550,11 @@ export default async function handler(
       );
     }
     const serverDidHash = hmacHex(IP_HASH_SALT, `did:${rawDid}`);
+    const uaHash = sha256Hex(getHeader(req, 'user-agent'));
     const uaBot = isLikelyBotRequest(req);
     const serverTimeMs = Date.now();
     const metaNonce = crypto.randomBytes(12).toString('base64url');
-    const metaToken = signMetaToken(ipHash, uaBot, serverTimeMs, metaNonce, serverDidHash);
+    const metaToken = signMetaToken(ipHash, uaBot, serverTimeMs, metaNonce, serverDidHash, uaHash);
     sendJson(res, 200, { ipHash, serverTimeMs, metaToken });
     return;
   }
@@ -612,11 +619,13 @@ export default async function handler(
 
     const rawDid = parseCookieHeader(req, 'td_did');
     const currentDidHash = rawDid ? hmacHex(IP_HASH_SALT, `did:${rawDid}`) : '';
+    const reqUaHash = sha256Hex(getHeader(req, 'user-agent'));
     const ipMatches = verifiedMeta.ipHash === reqIpHash;
     const didMatches = Boolean(currentDidHash && currentDidHash === verifiedMeta.serverDidHash);
+    const uaMatches = verifiedMeta.uaHash === reqUaHash;
 
-    // Allow 5G/cellular IP shifts when the signed HttpOnly device cookie matches the same phone
-    if (!ipMatches && !didMatches) {
+    // Resilient across 4G/5G IPv4-IPv6 shifts AND WebViews that drop HttpOnly cookies
+    if (!ipMatches && !didMatches && !uaMatches) {
       sendJson(res, 403, { error: 'Sesi jaringan berubah. Muat ulang halaman lalu coba lagi.' });
       return;
     }
@@ -760,8 +769,8 @@ export default async function handler(
     const ipMatches = typeof parsed.ip === 'string' && parsed.ip === reqIpHash;
     const didMatches = Boolean(reqDidHash && typeof parsed.dd === 'string' && parsed.dd === reqDidHash);
 
-    // Prevent forwarding /r/:token to remote bots while staying resilient to mobile 5G IP flips or WebView cookie isolation
-    if ((!ipMatches && !didMatches) || (!uaMatches && !didMatches)) {
+    // Prevent forwarding /r/:token to remote bots while staying resilient to 4G/5G IP flips and cookie-isolating WebViews
+    if (!ipMatches && !didMatches && !uaMatches) {
       sendHtml(
         res,
         410,

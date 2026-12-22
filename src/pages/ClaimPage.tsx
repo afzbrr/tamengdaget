@@ -390,27 +390,30 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
       }
 
       // 5. Server anti-bot gate BEFORE consuming a Firestore slot
-      const redirectRes = await fetch('/api/issue-redirect', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          code: activeDocId,
-          sealedUrl: preSealedUrl,
-          deviceHash,
-          metaToken: meta.metaToken,
-          botSignals,
-        }),
-      });
+      const callIssueRedirect = (tokenToUse: string) =>
+        fetch('/api/issue-redirect', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code: activeDocId,
+            sealedUrl: preSealedUrl,
+            deviceHash,
+            metaToken: tokenToUse,
+            botSignals,
+          }),
+        });
 
-      const redirectData = await redirectRes.json().catch(() => ({}));
+      let redirectRes = await callIssueRedirect(meta.metaToken);
+      let redirectData = await redirectRes.json().catch(() => ({}));
+
       if (!redirectRes.ok || typeof redirectData.redirectPath !== 'string') {
         const serverErr = typeof redirectData.error === 'string' ? redirectData.error : '';
         if (redirectRes.status === 403 && serverErr.includes('otomatis')) {
           setIsBlocked(true);
           return;
         }
-        // For transient network, rate limit, or session/IP refresh errors, let real users retry smoothly
+        // If session token expired or was already used, silently refresh & retry once seamlessly
         if (
           redirectRes.status === 403 &&
           (serverErr.includes('Sesi') || serverErr.includes('Token') || serverErr.includes('jaringan'))
@@ -421,15 +424,25 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           }).catch(() => null);
           if (refreshRes && refreshRes.ok) {
             const refreshed = (await refreshRes.json()) as MetaPayload;
-            if (refreshed && typeof refreshed.ipHash === 'string') {
+            if (refreshed && typeof refreshed.metaToken === 'string') {
               metaRef.current = refreshed;
               metaReceivedAtRef.current = Date.now();
+              // Respect the server 1.8s dwell check on the fresh token
+              await new Promise((resolve) => window.setTimeout(resolve, 1900));
+              redirectRes = await callIssueRedirect(refreshed.metaToken);
+              redirectData = await redirectRes.json().catch(() => ({}));
             }
           }
-          setClaimError('Sesi diperbarui. Tekan tombol CLAIM DAGET sekali lagi.');
+        }
+      }
+
+      if (!redirectRes.ok || typeof redirectData.redirectPath !== 'string') {
+        const finalErr = typeof redirectData.error === 'string' ? redirectData.error : '';
+        if (redirectRes.status === 403 && finalErr.includes('otomatis')) {
+          setIsBlocked(true);
           return;
         }
-        setClaimError(serverErr || 'Gagal memproses sebentar. Coba tekan CLAIM DAGET lagi.');
+        setClaimError(finalErr || 'Gagal memproses sebentar. Coba tekan CLAIM DAGET lagi.');
         return;
       }
 
