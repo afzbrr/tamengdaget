@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
-import { doc, getDoc, onSnapshot, runTransaction, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, onSnapshot, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { ArrowLeft } from 'lucide-react';
 import { ShieldLogo } from '../components/ShieldLogo';
 import { SpiderDecor } from '../components/SpiderDecor';
@@ -8,7 +8,6 @@ import {
   collectSilentBotSignals,
   computeDeviceHash,
   computeHardwareHash,
-  hasLocalClaim,
   hasLocalClaimDeep,
   markLocalClaim,
 } from '../lib/fingerprint';
@@ -48,7 +47,8 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
   const [daget, setDaget] = useState<DagetDoc | null>(null);
   const [docLoaded, setDocLoaded] = useState(false);
   const [notFound, setNotFound] = useState(false);
-  const [alreadyClaimed, setAlreadyClaimed] = useState(() => hasLocalClaim(code));
+  const [alreadyClaimed, setAlreadyClaimed] = useState(false);
+  const [identityChecked, setIdentityChecked] = useState(false);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [isClaiming, setIsClaiming] = useState(false);
@@ -120,23 +120,33 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
     };
   }, [code]);
 
-  // Resolve public slug -> active epoch docId via /slug_map/{code} (falls back cleanly to code)
+  // Resolve public slug -> active epoch docId via fresh server lookup on /slug_map/{code}
   useEffect(() => {
     setResolvedDocId(null);
+    setDaget(null);
     setDocLoaded(false);
     setNotFound(false);
-    setAlreadyClaimed(hasLocalClaim(code));
+    setAlreadyClaimed(false);
+    setIdentityChecked(false);
+    setIsRedirecting(false);
+    setIsBlocked(false);
+    setClaimError('');
+    honeypotTriggeredRef.current = false;
 
     if (!isValidCode(code)) {
       setNotFound(true);
       setDocLoaded(true);
+      setIdentityChecked(true);
       return;
     }
 
     let cancelled = false;
     const resolveSlug = async () => {
       try {
-        const snap = await getDoc(doc(db, 'slug_map', code));
+        // Always check server first so post-reset /danakaget/daget01 never hits a stale cache
+        const snap = await getDocFromServer(doc(db, 'slug_map', code)).catch(() =>
+          getDoc(doc(db, 'slug_map', code)),
+        );
         if (cancelled) return;
         if (snap.exists()) {
           const mapped = String(snap.data()?.docId || '');
@@ -184,11 +194,13 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
     return unsubscribe;
   }, [resolvedDocId]);
 
-  // Silent background device + hardware fingerprint + server IP-hash check
+  // Silent background device + hardware fingerprint + server IP-hash check scoped STRICTLY to resolvedDocId
   useEffect(() => {
     if (!resolvedDocId) return;
     let cancelled = false;
     const storageKey = resolvedDocId;
+    setAlreadyClaimed(false);
+    setIdentityChecked(false);
 
     const preloadIdentity = async () => {
       try {
@@ -203,11 +215,6 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
         deviceHashRef.current = deviceHash;
         hwHashRef.current = hwHash;
 
-        if (deepClaimed) {
-          setAlreadyClaimed(true);
-          return;
-        }
-
         if (metaRes.ok) {
           const meta = (await metaRes.json()) as MetaPayload;
           if (!cancelled && meta && typeof meta.ipHash === 'string') {
@@ -221,7 +228,15 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           }
         }
 
-        // Check ALL 3 Firestore guards silently (device token hash, hardware hash, IP hash)
+        if (deepClaimed) {
+          if (!cancelled) {
+            setAlreadyClaimed(true);
+            setIdentityChecked(true);
+          }
+          return;
+        }
+
+        // Check ALL 3 Firestore guards strictly for THIS link (resolvedDocId)
         const checks: Promise<boolean>[] = [
           getDoc(doc(db, 'dagets', resolvedDocId, 'claims', deviceHash)).then((s) => s.exists()),
           getDoc(doc(db, 'dagets', resolvedDocId, 'hw_claims', hwHash)).then((s) => s.exists()),
@@ -235,12 +250,19 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
         }
 
         const results = await Promise.all(checks);
-        if (!cancelled && results.some(Boolean)) {
-          markLocalClaim(storageKey);
-          setAlreadyClaimed(true);
+        if (!cancelled) {
+          const claimedForThisLink = results.some(Boolean);
+          if (claimedForThisLink) {
+            markLocalClaim(storageKey);
+          }
+          setAlreadyClaimed(claimedForThisLink);
+          setIdentityChecked(true);
         }
       } catch {
         // Silent background check: keep claiming safe via Firestore transaction
+        if (!cancelled) {
+          setIdentityChecked(true);
+        }
       }
     };
 
@@ -253,7 +275,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
   const remainingMs = daget ? Math.max(0, daget.expiresAtMs - nowMs) : 0;
 
   let viewState: ClaimViewState = 'loading';
-  if (!docLoaded) {
+  if (!docLoaded || (!notFound && !identityChecked)) {
     viewState = 'loading';
   } else if (notFound || !daget) {
     viewState = 'not-found';

@@ -41,7 +41,7 @@ export default function App() {
       {normalizedPath === '/owner' ? (
         <OwnerPage onNavigate={navigate} />
       ) : claimCode ? (
-        <ClaimPage code={claimCode} onNavigate={navigate} />
+        <ClaimPage key={claimCode} code={claimCode} onNavigate={navigate} />
       ) : (
         <CreatorPage onNavigate={navigate} />
       )}
