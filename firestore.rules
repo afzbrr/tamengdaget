@@ -120,6 +120,7 @@ service cloud.firestore {
           'lastClaimId',
           'lastIpHash',
           'lastHwHash',
+          'lastComboHash',
           'createdAt',
           'updatedAt'
         ])
@@ -143,6 +144,7 @@ service cloud.firestore {
         && (!('lastClaimId' in data) || isValidHash(data.lastClaimId))
         && (!('lastIpHash' in data) || isValidHash(data.lastIpHash))
         && (!('lastHwHash' in data) || isValidHash(data.lastHwHash))
+        && (!('lastComboHash' in data) || isValidHash(data.lastComboHash))
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
@@ -160,13 +162,14 @@ service cloud.firestore {
 
     function isValidClaim(data, code, deviceHash) {
       return data.keys().hasAll(['code', 'deviceHash', 'ipHash', 'claimedAt'])
-        && data.keys().hasOnly(['code', 'deviceHash', 'ipHash', 'hwHash', 'claimedAt'])
+        && data.keys().hasOnly(['code', 'deviceHash', 'ipHash', 'hwHash', 'comboHash', 'claimedAt'])
         && data.code is string
         && data.code == code
         && isValidHash(data.deviceHash)
         && data.deviceHash == deviceHash
         && isValidHash(data.ipHash)
         && (!('hwHash' in data) || isValidHash(data.hwHash))
+        && (!('comboHash' in data) || isValidHash(data.comboHash))
         && data.claimedAt is timestamp;
     }
 
@@ -194,6 +197,17 @@ service cloud.firestore {
         && data.claimedAt is timestamp;
     }
 
+    function isValidComboClaim(data, code, comboHash) {
+      return data.keys().hasAll(['code', 'deviceHash', 'comboHash', 'claimedAt'])
+        && data.keys().hasOnly(['code', 'deviceHash', 'comboHash', 'claimedAt'])
+        && data.code is string
+        && data.code == code
+        && isValidHash(data.deviceHash)
+        && isValidHash(data.comboHash)
+        && data.comboHash == comboHash
+        && data.claimedAt is timestamp;
+    }
+
     function isAtomicClaimUpdate(code) {
       return existing().status == 'active'
         && existing().remainingSlots > 0
@@ -205,6 +219,7 @@ service cloud.firestore {
             'lastClaimId',
             'lastIpHash',
             'lastHwHash',
+            'lastComboHash',
             'updatedAt'
           ])
         && incoming().code == existing().code
@@ -219,14 +234,13 @@ service cloud.firestore {
           )
         && incoming().updatedAt == request.time
         && isValidHash(incoming().lastClaimId)
-        && isValidHash(incoming().lastIpHash)
-        && isValidHash(incoming().lastHwHash)
         && !exists(/databases/$(database)/documents/dagets/$(code)/claims/$(incoming().lastClaimId))
         && existsAfter(/databases/$(database)/documents/dagets/$(code)/claims/$(incoming().lastClaimId))
-        && !exists(/databases/$(database)/documents/dagets/$(code)/ip_claims/$(incoming().lastIpHash))
-        && existsAfter(/databases/$(database)/documents/dagets/$(code)/ip_claims/$(incoming().lastIpHash))
-        && !exists(/databases/$(database)/documents/dagets/$(code)/hw_claims/$(incoming().lastHwHash))
-        && existsAfter(/databases/$(database)/documents/dagets/$(code)/hw_claims/$(incoming().lastHwHash));
+        && (!('lastComboHash' in incoming()) || (
+            isValidHash(incoming().lastComboHash)
+            && !exists(/databases/$(database)/documents/dagets/$(code)/combo_claims/$(incoming().lastComboHash))
+            && existsAfter(/databases/$(database)/documents/dagets/$(code)/combo_claims/$(incoming().lastComboHash))
+          ));
     }
 
     match /dagets/{code} {
@@ -284,8 +298,24 @@ service cloud.firestore {
           && getAfter(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots
              == get(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots - 1
           && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastClaimId == deviceHash
-          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastIpHash == incoming().ipHash
-          && (!('hwHash' in incoming()) || getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastHwHash == incoming().hwHash);
+          && (!('comboHash' in incoming()) || getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastComboHash == incoming().comboHash);
+
+        allow update, delete: if false;
+      }
+
+      match /combo_claims/{comboHash} {
+        allow get: if isValidCode(code) && isValidHash(comboHash);
+        allow list: if false;
+
+        allow create: if isValidCode(code)
+          && isValidHash(comboHash)
+          && isValidComboClaim(incoming(), code, comboHash)
+          && incoming().claimedAt == request.time
+          && exists(/databases/$(database)/documents/dagets/$(code))
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots
+             == get(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots - 1
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastComboHash == comboHash
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastClaimId == incoming().deviceHash;
 
         allow update, delete: if false;
       }

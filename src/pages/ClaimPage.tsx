@@ -5,7 +5,9 @@ import { ShieldLogo } from '../components/ShieldLogo';
 import { SpiderDecor } from '../components/SpiderDecor';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
+  clearLocalClaim,
   collectSilentBotSignals,
+  computeComboHash,
   computeDeviceHash,
   computeHardwareHash,
   hasLocalClaimDeep,
@@ -143,10 +145,16 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
     let cancelled = false;
     const resolveSlug = async () => {
       try {
-        // Always check server first so post-reset /danakaget/daget01 never hits a stale cache
-        const snap = await getDocFromServer(doc(db, 'slug_map', code)).catch(() =>
-          getDoc(doc(db, 'slug_map', code)),
-        );
+        const slugRef = doc(db, 'slug_map', code);
+        // Always check server first (with one quick retry) so post-reset /danakaget/daget01 never hits a stale cache
+        let snap = await getDocFromServer(slugRef).catch(() => null);
+        if (!snap && !cancelled) {
+          await new Promise((resolve) => window.setTimeout(resolve, 400));
+          snap = await getDocFromServer(slugRef).catch(() => null);
+        }
+        if (!snap) {
+          snap = await getDoc(slugRef);
+        }
         if (cancelled) return;
         if (snap.exists()) {
           const mapped = String(snap.data()?.docId || '');
@@ -228,34 +236,48 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           }
         }
 
-        if (deepClaimed) {
-          if (!cancelled) {
-            setAlreadyClaimed(true);
-            setIdentityChecked(true);
-          }
-          return;
-        }
+        // Check deviceHash and composite (IP + hardware) strictly for THIS link (resolvedDocId).
+        // Standalone IP or hardware hashes are NOT checked so friends on shared Wi-Fi/CGNAT
+        // or users with identical phone models are never falsely blocked.
+        const deviceClaimedPromise = getDoc(
+          doc(db, 'dagets', resolvedDocId, 'claims', deviceHash),
+        )
+          .then((s) => s.exists())
+          .catch(() => null);
 
-        // Check ALL 3 Firestore guards strictly for THIS link (resolvedDocId)
-        const checks: Promise<boolean>[] = [
-          getDoc(doc(db, 'dagets', resolvedDocId, 'claims', deviceHash)).then((s) => s.exists()),
-          getDoc(doc(db, 'dagets', resolvedDocId, 'hw_claims', hwHash)).then((s) => s.exists()),
-        ];
+        let comboClaimedPromise: Promise<boolean | null> = Promise.resolve(false);
         if (metaRef.current?.ipHash) {
-          checks.push(
-            getDoc(doc(db, 'dagets', resolvedDocId, 'ip_claims', metaRef.current.ipHash)).then((s) =>
-              s.exists(),
-            ),
-          );
+          const comboHash = await computeComboHash(metaRef.current.ipHash, hwHash);
+          comboClaimedPromise = getDoc(
+            doc(db, 'dagets', resolvedDocId, 'combo_claims', comboHash),
+          )
+            .then((s) => s.exists())
+            .catch(() => null);
         }
 
-        const results = await Promise.all(checks);
+        const [deviceClaimed, comboClaimed] = await Promise.all([
+          deviceClaimedPromise,
+          comboClaimedPromise,
+        ]);
+
         if (!cancelled) {
-          const claimedForThisLink = results.some(Boolean);
-          if (claimedForThisLink) {
-            markLocalClaim(storageKey);
+          // Auto-heal stale local flags poisoned by the old IP/hardware-only check
+          if (deepClaimed && deviceClaimed === false && comboClaimed === false) {
+            clearLocalClaim(storageKey);
+            setAlreadyClaimed(false);
+            setIdentityChecked(true);
+            return;
           }
-          setAlreadyClaimed(claimedForThisLink);
+
+          if (deviceClaimed === true) {
+            markLocalClaim(storageKey);
+            setAlreadyClaimed(true);
+          } else if (comboClaimed === true) {
+            // Do not poison persistent localStorage on a combo match so switching networks stays safe
+            setAlreadyClaimed(true);
+          } else {
+            setAlreadyClaimed(deepClaimed);
+          }
           setIdentityChecked(true);
         }
       } catch {
@@ -362,17 +384,19 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
       }
 
       const ipHash = meta.ipHash;
+      const comboHash = await computeComboHash(ipHash, hwHash);
 
       // 4. Read-only pre-flight first so bots failing server checks NEVER burn a real winner slot!
-      const [preClaim, preIp, preHw, preVault] = await Promise.all([
+      const [preClaim, preCombo, preVault] = await Promise.all([
         getDoc(doc(db, 'dagets', activeDocId, 'claims', deviceHash)),
-        getDoc(doc(db, 'dagets', activeDocId, 'ip_claims', ipHash)),
-        getDoc(doc(db, 'dagets', activeDocId, 'hw_claims', hwHash)),
+        getDoc(doc(db, 'dagets', activeDocId, 'combo_claims', comboHash)),
         getDoc(doc(db, 'dagets', activeDocId, 'vault', 'target')),
       ]);
 
-      if (preClaim.exists() || preIp.exists() || preHw.exists()) {
-        markLocalClaim(activeDocId);
+      if (preClaim.exists() || preCombo.exists()) {
+        if (preClaim.exists()) {
+          markLocalClaim(activeDocId);
+        }
         setAlreadyClaimed(true);
         return;
       }
@@ -446,30 +470,28 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
         return;
       }
 
-      // 6. Atomic Firestore transaction: verify slot/expiry & ALL 3 duplicate guards (device + IP + hardware)
-      type TxResult = { status: 'ok' | 'claimed' | 'empty' | 'expired' };
+      // 6. Atomic Firestore transaction: verify slot/expiry & duplicate guards (deviceHash + IP+hardware comboHash)
+      type TxResult = { status: 'ok' | 'claimed' | 'empty' | 'expired'; byDevice?: boolean };
       let txResult: TxResult;
 
       try {
         txResult = await runTransaction(db, async (tx): Promise<TxResult> => {
           const dagetRef = doc(db, 'dagets', activeDocId);
           const claimRef = doc(db, 'dagets', activeDocId, 'claims', deviceHash!);
-          const ipClaimRef = doc(db, 'dagets', activeDocId, 'ip_claims', ipHash);
-          const hwClaimRef = doc(db, 'dagets', activeDocId, 'hw_claims', hwHash!);
+          const comboClaimRef = doc(db, 'dagets', activeDocId, 'combo_claims', comboHash);
 
-          const [dagetSnap, claimSnap, ipClaimSnap, hwClaimSnap] = await Promise.all([
+          const [dagetSnap, claimSnap, comboClaimSnap] = await Promise.all([
             tx.get(dagetRef),
             tx.get(claimRef),
-            tx.get(ipClaimRef),
-            tx.get(hwClaimRef),
+            tx.get(comboClaimRef),
           ]);
 
           if (!dagetSnap.exists()) {
             return { status: 'empty' };
           }
 
-          if (claimSnap.exists() || ipClaimSnap.exists() || hwClaimSnap.exists()) {
-            return { status: 'claimed' };
+          if (claimSnap.exists() || comboClaimSnap.exists()) {
+            return { status: 'claimed', byDevice: claimSnap.exists() };
           }
 
           const current = dagetSnap.data() as DagetDoc;
@@ -487,8 +509,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
             remainingSlots: nextSlots,
             status: nextSlots === 0 ? 'empty' : 'active',
             lastClaimId: deviceHash,
-            lastIpHash: ipHash,
-            lastHwHash: hwHash,
+            lastComboHash: comboHash,
             updatedAt: serverTimestamp(),
           });
 
@@ -497,22 +518,14 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
             deviceHash,
             ipHash,
             hwHash,
+            comboHash,
             claimedAt: serverTimestamp(),
           });
 
-          tx.set(ipClaimRef, {
+          tx.set(comboClaimRef, {
             code: activeDocId,
             deviceHash,
-            ipHash,
-            hwHash,
-            claimedAt: serverTimestamp(),
-          });
-
-          tx.set(hwClaimRef, {
-            code: activeDocId,
-            deviceHash,
-            ipHash,
-            hwHash,
+            comboHash,
             claimedAt: serverTimestamp(),
           });
 
@@ -547,7 +560,9 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
       }
 
       if (txResult.status === 'claimed') {
-        markLocalClaim(activeDocId);
+        if (txResult.byDevice) {
+          markLocalClaim(activeDocId);
+        }
         setAlreadyClaimed(true);
         return;
       }
@@ -556,10 +571,9 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
         return;
       }
 
-      // 7. Mark claimed across localStorage + cookie + IndexedDB immediately
+      // 7. Mark claimed across localStorage + cookie + IndexedDB and jump straight to DANA
       markLocalClaim(activeDocId);
       setIsRedirecting(true);
-      setAlreadyClaimed(true);
       window.location.assign(redirectData.redirectPath);
     } catch (err) {
       console.error('Claim failed:', err);

@@ -54,6 +54,13 @@
           "pattern": "^[a-f0-9]+$",
           "description": "SHA-256 deterministic hardware/device signature recorded atomically during the latest claim transaction."
         },
+        "lastComboHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 composite hash combining IP hash and hardware signature to stop incognito double-claims without blocking shared Wi-Fi or identical phone models."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -127,6 +134,20 @@
           "maxLength": 64,
           "pattern": "^[a-f0-9]+$",
           "description": "Server-salted HMAC-SHA256 hash of requester IP address (no raw IP stored)."
+        },
+        "hwHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 deterministic hardware/device signature."
+        },
+        "comboHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 composite hash combining IP hash and hardware signature."
         },
         "claimedAt": {
           "type": "string",
@@ -217,6 +238,40 @@
         }
       },
       "required": ["code", "deviceHash", "ipHash", "hwHash", "claimedAt"]
+    },
+    "DagetComboClaim": {
+      "title": "DagetComboClaim",
+      "description": "Immutable claim receipt keyed by composite IP+hardware hash to stop same-phone incognito double-claims without falsely blocking shared Wi-Fi/CGNAT or identical phone models.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 28,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Parent daget code."
+        },
+        "deviceHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 hash of the claiming device."
+        },
+        "comboHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 composite hash combining IP hash and hardware signature."
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this IP+hardware pair claimed the daget."
+        }
+      },
+      "required": ["code", "deviceHash", "comboHash", "claimedAt"]
     },
     "OwnerActivity": {
       "title": "OwnerActivity",
@@ -359,7 +414,11 @@
     },
     "/dagets/{code}/hw_claims/{hwHash}": {
       "schema": { "$ref": "#/entities/DagetHwClaim" },
-      "description": "Immutable per-hardware-signature claim receipts enforced atomically alongside slot decrements."
+      "description": "Legacy immutable per-hardware-signature claim receipts."
+    },
+    "/dagets/{code}/combo_claims/{comboHash}": {
+      "schema": { "$ref": "#/entities/DagetComboClaim" },
+      "description": "Immutable per-IP+hardware claim receipts enforced atomically alongside slot decrements."
     },
     "/owner_activity/{code}": {
       "schema": { "$ref": "#/entities/OwnerActivity" },

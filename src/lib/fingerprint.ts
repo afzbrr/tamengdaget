@@ -223,6 +223,10 @@ export async function computeDeviceHash(): Promise<string> {
   return sha256Hex(`${token}||${buildHardwareSignatureRaw()}`);
 }
 
+export async function computeComboHash(ipHash: string, hwHash: string): Promise<string> {
+  return sha256Hex(`combo-v1||${ipHash}||${hwHash}`);
+}
+
 export function hasLocalClaim(code: string): boolean {
   try {
     if (window.localStorage.getItem(`${CLAIM_PREFIX}${code}`) === '1') {
@@ -252,6 +256,20 @@ export function markLocalClaim(code: string): void {
   }
   writeCookie(`${COOKIE_CLAIM_PREFIX}${code}`, '1');
   void idbSet(`${CLAIM_PREFIX}${code}`, '1');
+}
+
+export function clearLocalClaim(code: string): void {
+  try {
+    window.localStorage.removeItem(`${CLAIM_PREFIX}${code}`);
+  } catch {
+    // Ignore storage errors
+  }
+  try {
+    document.cookie = `${COOKIE_CLAIM_PREFIX}${code}=; Max-Age=0; Path=/; SameSite=Lax`;
+  } catch {
+    // Ignore cookie errors
+  }
+  void idbSet(`${CLAIM_PREFIX}${code}`, '0');
 }
 
 export interface SilentBotSignals {
