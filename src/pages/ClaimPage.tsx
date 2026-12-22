@@ -56,6 +56,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
   const [isBlocked, setIsBlocked] = useState(false);
   const [claimError, setClaimError] = useState('');
   const [shieldWaitLeft, setShieldWaitLeft] = useState(2);
+  const [resolvedDocId, setResolvedDocId] = useState<string | null>(null);
 
   const mountTimeRef = useRef(Date.now());
   const deviceHashRef = useRef<string | null>(null);
@@ -119,17 +120,51 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
     };
   }, [code]);
 
-  // Real-time slot & expiry listener (NEVER fetches encrypted vault or original URL)
+  // Resolve public slug -> active epoch docId via /slug_map/{code} (falls back cleanly to code)
   useEffect(() => {
+    setResolvedDocId(null);
+    setDocLoaded(false);
+    setNotFound(false);
+    setAlreadyClaimed(hasLocalClaim(code));
+
     if (!isValidCode(code)) {
       setNotFound(true);
       setDocLoaded(true);
       return;
     }
 
-    const dagetPath = `dagets/${code}`;
+    let cancelled = false;
+    const resolveSlug = async () => {
+      try {
+        const snap = await getDoc(doc(db, 'slug_map', code));
+        if (cancelled) return;
+        if (snap.exists()) {
+          const mapped = String(snap.data()?.docId || '');
+          if (mapped && isValidCode(mapped)) {
+            setResolvedDocId(mapped);
+            return;
+          }
+        }
+        setResolvedDocId(code);
+      } catch {
+        if (!cancelled) {
+          setResolvedDocId(code);
+        }
+      }
+    };
+    void resolveSlug();
+    return () => {
+      cancelled = true;
+    };
+  }, [code]);
+
+  // Real-time slot & expiry listener (NEVER fetches encrypted vault or original URL)
+  useEffect(() => {
+    if (!resolvedDocId) return;
+
+    const dagetPath = `dagets/${resolvedDocId}`;
     const unsubscribe = onSnapshot(
-      doc(db, 'dagets', code),
+      doc(db, 'dagets', resolvedDocId),
       (snap) => {
         if (!snap.exists()) {
           setNotFound(true);
@@ -147,17 +182,18 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
     );
 
     return unsubscribe;
-  }, [code]);
+  }, [resolvedDocId]);
 
   // Silent background device + hardware fingerprint + server IP-hash check
   useEffect(() => {
-    if (!isValidCode(code)) return;
+    if (!resolvedDocId) return;
     let cancelled = false;
+    const storageKey = resolvedDocId;
 
     const preloadIdentity = async () => {
       try {
         const [deepClaimed, deviceHash, hwHash, metaRes] = await Promise.all([
-          hasLocalClaimDeep(code),
+          hasLocalClaimDeep(storageKey),
           computeDeviceHash(),
           computeHardwareHash(),
           fetch('/api/client-meta', { cache: 'no-store', credentials: 'same-origin' }),
@@ -187,12 +223,12 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
 
         // Check ALL 3 Firestore guards silently (device token hash, hardware hash, IP hash)
         const checks: Promise<boolean>[] = [
-          getDoc(doc(db, 'dagets', code, 'claims', deviceHash)).then((s) => s.exists()),
-          getDoc(doc(db, 'dagets', code, 'hw_claims', hwHash)).then((s) => s.exists()),
+          getDoc(doc(db, 'dagets', resolvedDocId, 'claims', deviceHash)).then((s) => s.exists()),
+          getDoc(doc(db, 'dagets', resolvedDocId, 'hw_claims', hwHash)).then((s) => s.exists()),
         ];
         if (metaRef.current?.ipHash) {
           checks.push(
-            getDoc(doc(db, 'dagets', code, 'ip_claims', metaRef.current.ipHash)).then((s) =>
+            getDoc(doc(db, 'dagets', resolvedDocId, 'ip_claims', metaRef.current.ipHash)).then((s) =>
               s.exists(),
             ),
           );
@@ -200,7 +236,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
 
         const results = await Promise.all(checks);
         if (!cancelled && results.some(Boolean)) {
-          markLocalClaim(code);
+          markLocalClaim(storageKey);
           setAlreadyClaimed(true);
         }
       } catch {
@@ -212,7 +248,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
     return () => {
       cancelled = true;
     };
-  }, [code]);
+  }, [resolvedDocId]);
 
   const remainingMs = daget ? Math.max(0, daget.expiresAtMs - nowMs) : 0;
 
@@ -236,7 +272,8 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
   }
 
   const handleClaimClick = async (event: MouseEvent<HTMLButtonElement>) => {
-    if (isClaiming || viewState !== 'active' || !daget || shieldWaitLeft > 0) return;
+    if (isClaiming || viewState !== 'active' || !daget || !resolvedDocId || shieldWaitLeft > 0) return;
+    const activeDocId = resolvedDocId;
     setClaimError('');
     setIsClaiming(true);
 
@@ -300,23 +337,23 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
         }
         meta = (await metaRes.json()) as MetaPayload;
         metaRef.current = meta;
+        metaReceivedAtRef.current = Date.now();
         setClaimError('Sedang menyiapkan pengaman. Tekan CLAIM DAGET sekali lagi.');
         return;
       }
 
       const ipHash = meta.ipHash;
 
-      // 4. Exchange sealed verification via server AFTER ensuring the device hasn't claimed yet.
-      // Check read-only pre-flight first so bots failing server checks NEVER burn a real winner slot!
+      // 4. Read-only pre-flight first so bots failing server checks NEVER burn a real winner slot!
       const [preClaim, preIp, preHw, preVault] = await Promise.all([
-        getDoc(doc(db, 'dagets', code, 'claims', deviceHash)),
-        getDoc(doc(db, 'dagets', code, 'ip_claims', ipHash)),
-        getDoc(doc(db, 'dagets', code, 'hw_claims', hwHash)),
-        getDoc(doc(db, 'dagets', code, 'vault', 'target')),
+        getDoc(doc(db, 'dagets', activeDocId, 'claims', deviceHash)),
+        getDoc(doc(db, 'dagets', activeDocId, 'ip_claims', ipHash)),
+        getDoc(doc(db, 'dagets', activeDocId, 'hw_claims', hwHash)),
+        getDoc(doc(db, 'dagets', activeDocId, 'vault', 'target')),
       ]);
 
       if (preClaim.exists() || preIp.exists() || preHw.exists()) {
-        markLocalClaim(code);
+        markLocalClaim(activeDocId);
         setAlreadyClaimed(true);
         return;
       }
@@ -339,7 +376,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          code,
+          code: activeDocId,
           sealedUrl: preSealedUrl,
           deviceHash,
           metaToken: meta.metaToken,
@@ -363,10 +400,10 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
 
       try {
         txResult = await runTransaction(db, async (tx): Promise<TxResult> => {
-          const dagetRef = doc(db, 'dagets', code);
-          const claimRef = doc(db, 'dagets', code, 'claims', deviceHash!);
-          const ipClaimRef = doc(db, 'dagets', code, 'ip_claims', ipHash);
-          const hwClaimRef = doc(db, 'dagets', code, 'hw_claims', hwHash!);
+          const dagetRef = doc(db, 'dagets', activeDocId);
+          const claimRef = doc(db, 'dagets', activeDocId, 'claims', deviceHash!);
+          const ipClaimRef = doc(db, 'dagets', activeDocId, 'ip_claims', ipHash);
+          const hwClaimRef = doc(db, 'dagets', activeDocId, 'hw_claims', hwHash!);
 
           const [dagetSnap, claimSnap, ipClaimSnap, hwClaimSnap] = await Promise.all([
             tx.get(dagetRef),
@@ -404,7 +441,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           });
 
           tx.set(claimRef, {
-            code,
+            code: activeDocId,
             deviceHash,
             ipHash,
             hwHash,
@@ -412,7 +449,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           });
 
           tx.set(ipClaimRef, {
-            code,
+            code: activeDocId,
             deviceHash,
             ipHash,
             hwHash,
@@ -420,7 +457,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           });
 
           tx.set(hwClaimRef, {
-            code,
+            code: activeDocId,
             deviceHash,
             ipHash,
             hwHash,
@@ -435,11 +472,11 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           setClaimError('Slot baru saja berubah atau sudah habis. Muat ulang sebentar.');
           return;
         }
-        handleFirestoreError(txErr, OperationType.WRITE, `dagets/${code}`);
+        handleFirestoreError(txErr, OperationType.WRITE, `dagets/${activeDocId}`);
       }
 
       if (txResult.status === 'claimed') {
-        markLocalClaim(code);
+        markLocalClaim(activeDocId);
         setAlreadyClaimed(true);
         return;
       }
@@ -449,7 +486,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
       }
 
       // 7. Mark claimed across localStorage + cookie + IndexedDB immediately
-      markLocalClaim(code);
+      markLocalClaim(activeDocId);
       setIsRedirecting(true);
       setAlreadyClaimed(true);
       window.location.assign(redirectData.redirectPath);

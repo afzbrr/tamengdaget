@@ -18,8 +18,15 @@ service cloud.firestore {
     function isValidCode(code) {
       return code is string
         && code.size() >= 6
-        && code.size() <= 16
+        && code.size() <= 28
         && code.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string
+        && slug.size() >= 6
+        && slug.size() <= 16
+        && slug.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
     function isValidHash(h) {
@@ -39,6 +46,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'code',
+          'slug',
           'creatorName',
           'creatorKey',
           'totalSlots',
@@ -47,6 +55,7 @@ service cloud.firestore {
         ])
         && data.code is string
         && data.code == code
+        && (!('slug' in data) || isValidSlug(data.slug))
         && data.creatorName is string
         && data.creatorName.size() >= 2
         && data.creatorName.size() <= 40
@@ -74,10 +83,20 @@ service cloud.firestore {
 
     function isValidDagetCounter(data) {
       return data.keys().hasAll(['count', 'updatedAt'])
-        && data.keys().hasOnly(['count', 'updatedAt'])
+        && data.keys().hasOnly(['count', 'epoch', 'updatedAt'])
         && data.count is int
-        && data.count >= 1
+        && data.count >= 0
         && data.count <= 1000000000
+        && (!('epoch' in data) || (data.epoch is int && data.epoch >= 0 && data.epoch <= 1000000))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSlugMap(data, slug) {
+      return data.keys().hasAll(['slug', 'docId', 'updatedAt'])
+        && data.keys().hasOnly(['slug', 'docId', 'updatedAt'])
+        && data.slug is string
+        && data.slug == slug
+        && isValidCode(data.docId)
         && data.updatedAt is timestamp;
     }
 
@@ -107,7 +126,7 @@ service cloud.firestore {
         && data.code is string
         && data.code == code
         && data.code.size() >= 6
-        && data.code.size() <= 16
+        && data.code.size() <= 28
         && data.totalSlots is int
         && data.totalSlots >= 1
         && data.totalSlots <= 1000
@@ -330,33 +349,59 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    match /slug_map/{slug} {
+      allow get: if isValidSlug(slug);
+      allow list: if false;
+
+      allow create: if isValidSlug(slug)
+        && isValidSlugMap(incoming(), slug)
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/dagets/$(incoming().docId));
+
+      allow update: if isValidSlug(slug)
+        && isValidSlugMap(incoming(), slug)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['docId', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/dagets/$(incoming().docId));
+
+      allow delete: if false;
+    }
+
     match /owner_settings/{docId} {
-      allow get: if docId == 'leaderboard' || docId == 'daget_counter';
+      allow get: if docId == 'leaderboard' || docId == 'activity' || docId == 'daget_counter';
       allow list: if false;
 
       allow create: if (
-          docId == 'leaderboard'
+          (docId == 'leaderboard' || docId == 'activity')
           && isValidOwnerSettings(incoming())
           && incoming().updatedAt == request.time
         ) || (
           docId == 'daget_counter'
           && isValidDagetCounter(incoming())
-          && incoming().count == 1
+          && (incoming().count == 0 || incoming().count == 1)
           && incoming().updatedAt == request.time
-          && existsAfter(/databases/$(database)/documents/dagets/daget01)
         );
 
       allow update: if (
-          docId == 'leaderboard'
+          (docId == 'leaderboard' || docId == 'activity')
           && isValidOwnerSettings(incoming())
           && incoming().diff(existing()).affectedKeys().hasOnly(['resetAtMs', 'updatedAt'])
           && incoming().updatedAt == request.time
         ) || (
           docId == 'daget_counter'
           && isValidDagetCounter(incoming())
-          && incoming().diff(existing()).affectedKeys().hasOnly(['count', 'updatedAt'])
-          && incoming().count == existing().count + 1
+          && incoming().diff(existing()).affectedKeys().hasOnly(['count', 'epoch', 'updatedAt'])
           && incoming().updatedAt == request.time
+          && (
+              (
+                incoming().count == existing().count + 1
+                && incoming().get('epoch', 0) == existing().get('epoch', 0)
+              )
+              || (
+                incoming().count == 0
+                && incoming().get('epoch', 0) == existing().get('epoch', 0) + 1
+              )
+            )
         );
 
       allow delete: if false;

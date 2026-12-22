@@ -1,6 +1,6 @@
 export const CODE_REGEX = /^[a-zA-Z0-9_-]+$/;
 export const CODE_MIN_LEN = 6;
-export const CODE_MAX_LEN = 16;
+export const CODE_MAX_LEN = 28;
 export const CREATOR_NAME_MIN_LEN = 2;
 export const CREATOR_NAME_MAX_LEN = 40;
 export const CREATOR_NAME_REGEX = /^[a-zA-Z0-9\s._-]+$/;
@@ -91,6 +91,12 @@ export function isValidDanaKagetUrl(raw: string): boolean {
 export function formatSequentialDagetCode(sequenceNumber: number): string {
   const safeNum = Math.max(1, Math.floor(sequenceNumber));
   return `daget${String(safeNum).padStart(2, '0')}`;
+}
+
+export function formatEpochDagetDocId(sequenceNumber: number, epoch: number): string {
+  const slug = formatSequentialDagetCode(sequenceNumber);
+  const safeEpoch = Math.max(0, Math.floor(epoch));
+  return safeEpoch > 0 ? `e${safeEpoch}_${slug}` : slug;
 }
 
 export function buildShieldPath(code: string): string {

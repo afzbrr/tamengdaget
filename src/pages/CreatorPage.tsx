@@ -9,6 +9,7 @@ import {
   buildShieldPath,
   CREATOR_NAME_MAX_LEN,
   DURATION_OPTIONS,
+  formatEpochDagetDocId,
   formatSequentialDagetCode,
   isValidCreatorName,
   MAX_SLOTS,
@@ -119,7 +120,7 @@ export function CreatorPage({ onNavigate }: CreatorPageProps) {
       const baseTimeMs = typeof metaData.serverTimeMs === 'number' ? metaData.serverTimeMs : Date.now();
       const expiresAtMs = baseTimeMs + durationMinutes * 60_000;
 
-      // 2. Atomically allocate sequential code (daget01, daget02, ...) and write metadata, encrypted vault, and owner activity
+      // 2. Atomically allocate sequential slug (daget01, daget02, ...) inside the active reset epoch
       const creatorKey = normalizeCreatorKey(cleanName);
       const counterRef = doc(db, 'owner_settings', 'daget_counter');
       let code = 'daget01';
@@ -128,15 +129,21 @@ export function CreatorPage({ onNavigate }: CreatorPageProps) {
         code = await runTransaction(db, async (tx) => {
           const counterSnap = await tx.get(counterRef);
           const currentCount = counterSnap.exists() ? Number(counterSnap.data()?.count || 0) : 0;
+          const currentEpoch = counterSnap.exists() ? Number(counterSnap.data()?.epoch || 0) : 0;
+          const safeEpoch = Number.isInteger(currentEpoch) && currentEpoch >= 0 ? currentEpoch : 0;
           const nextNum = Number.isInteger(currentCount) && currentCount >= 0 ? currentCount + 1 : 1;
-          const nextCode = formatSequentialDagetCode(nextNum);
 
-          const dagetRef = doc(db, 'dagets', nextCode);
-          const vaultRef = doc(db, 'dagets', nextCode, 'vault', 'target');
-          const activityRef = doc(db, 'owner_activity', nextCode);
+          const slug = formatSequentialDagetCode(nextNum);
+          const docId = formatEpochDagetDocId(nextNum, safeEpoch);
+
+          const dagetRef = doc(db, 'dagets', docId);
+          const vaultRef = doc(db, 'dagets', docId, 'vault', 'target');
+          const activityRef = doc(db, 'owner_activity', docId);
+          const slugMapRef = doc(db, 'slug_map', slug);
+          const existingSlugSnap = await tx.get(slugMapRef);
 
           tx.set(dagetRef, {
-            code: nextCode,
+            code: docId,
             totalSlots: parsedSlots,
             remainingSlots: parsedSlots,
             durationMinutes,
@@ -145,30 +152,45 @@ export function CreatorPage({ onNavigate }: CreatorPageProps) {
             createdAt: serverTimestamp(),
           });
           tx.set(vaultRef, {
-            code: nextCode,
+            code: docId,
             sealedUrl: sealData.sealedUrl,
             createdAt: serverTimestamp(),
           });
           tx.set(activityRef, {
-            code: nextCode,
+            code: docId,
+            slug,
             creatorName: cleanName,
             creatorKey,
             totalSlots: parsedSlots,
             durationMinutes,
             createdAt: serverTimestamp(),
           });
+          if (existingSlugSnap.exists()) {
+            tx.update(slugMapRef, {
+              docId,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            tx.set(slugMapRef, {
+              slug,
+              docId,
+              updatedAt: serverTimestamp(),
+            });
+          }
           if (counterSnap.exists()) {
             tx.update(counterRef, {
               count: nextNum,
+              epoch: safeEpoch,
               updatedAt: serverTimestamp(),
             });
           } else {
             tx.set(counterRef, {
               count: nextNum,
+              epoch: safeEpoch,
               updatedAt: serverTimestamp(),
             });
           }
-          return nextCode;
+          return slug;
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, 'owner_settings/daget_counter');

@@ -48,7 +48,7 @@ const usedRedirectNonces = new Map<string, number>();
 const usedMetaNonces = new Map<string, number>();
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 
-const CODE_REGEX = /^[a-zA-Z0-9_-]{6,16}$/;
+const CODE_REGEX = /^[a-zA-Z0-9_-]{6,28}$/;
 const HASH_REGEX = /^[a-f0-9]{64}$/;
 const SEALED_REGEX = /^[A-Za-z0-9_.-]{32,2048}$/;
 
@@ -859,6 +859,17 @@ export default async function handler(
   }
 
   if (routePath === '/api/owner/reset-leaderboard' && method === 'POST') {
+    const authHeader = getHeader(req, 'authorization');
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token || !verifyOwnerSessionToken(token)) {
+      sendJson(res, 401, { error: 'Sesi owner tidak valid. Masukkan PIN ulang.' });
+      return;
+    }
+    sendJson(res, 200, { resetAtMs: Date.now() });
+    return;
+  }
+
+  if (routePath === '/api/owner/reset-activity' && method === 'POST') {
     const authHeader = getHeader(req, 'authorization');
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!token || !verifyOwnerSessionToken(token)) {

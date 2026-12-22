@@ -7,6 +7,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   type Timestamp,
@@ -35,6 +36,7 @@ interface OwnerPageProps {
 interface ActivityRecord {
   id: string;
   code: string;
+  slug: string;
   creatorName: string;
   creatorKey: string;
   totalSlots: number;
@@ -62,12 +64,16 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
   const [activities, setActivities] = useState<ActivityRecord[]>([]);
   const [totalCountAllTime, setTotalCountAllTime] = useState<number | null>(null);
   const [resetAtMs, setResetAtMs] = useState<number>(0);
+  const [activityResetAtMs, setActivityResetAtMs] = useState<number>(0);
   const [loadingData, setLoadingData] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [confirmingReset, setConfirmingReset] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
   const [resetNotice, setResetNotice] = useState('');
+  const [confirmingActivityReset, setConfirmingActivityReset] = useState(false);
+  const [isResettingActivity, setIsResettingActivity] = useState(false);
+  const [activityResetNotice, setActivityResetNotice] = useState('');
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
   // Update relative timestamps every 15s (synced to WIB display)
@@ -141,6 +147,21 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
       },
     );
 
+    const unsubActivitySettings = onSnapshot(
+      doc(db, 'owner_settings', 'activity'),
+      (snap) => {
+        if (snap.exists()) {
+          const val = Number(snap.data()?.resetAtMs || 0);
+          setActivityResetAtMs(Number.isFinite(val) ? val : 0);
+        } else {
+          setActivityResetAtMs(0);
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, 'owner_settings/activity');
+      },
+    );
+
     const q = query(collection(db, activityPath), orderBy('createdAt', 'desc'), limit(150));
     const unsubActivity = onSnapshot(
       q,
@@ -148,9 +169,11 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
         const rows: ActivityRecord[] = snapshot.docs.map((docSnap) => {
           const data = docSnap.data();
           const ts = data.createdAt as Timestamp | undefined;
+          const docCode = String(data.code || docSnap.id);
           return {
             id: docSnap.id,
-            code: String(data.code || docSnap.id),
+            code: docCode,
+            slug: String(data.slug || docCode),
             creatorName: String(data.creatorName || 'Tanpa Nama'),
             creatorKey: String(data.creatorKey || docSnap.id),
             totalSlots: Number(data.totalSlots || 0),
@@ -170,9 +193,15 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
 
     return () => {
       unsubSettings();
+      unsubActivitySettings();
       unsubActivity();
     };
   }, [isUnlocked]);
+
+  const visibleActivities = useMemo(
+    () => activities.filter((item) => item.createdAtMs >= activityResetAtMs),
+    [activities, activityResetAtMs],
+  );
 
   const leaderboardActivities = useMemo(
     () => activities.filter((item) => item.createdAtMs >= resetAtMs),
@@ -208,8 +237,8 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
   }, [leaderboardActivities]);
 
   const totalSlotsSum = useMemo(
-    () => activities.reduce((sum, item) => sum + item.totalSlots, 0),
-    [activities],
+    () => visibleActivities.reduce((sum, item) => sum + item.totalSlots, 0),
+    [visibleActivities],
   );
 
   const handlePinSubmit = async (e: FormEvent) => {
@@ -289,8 +318,72 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
     }
   };
 
-  const handleCopyShieldLink = async (code: string) => {
-    const url = `${window.location.origin}${buildShieldPath(code)}`;
+  const handleResetActivity = async () => {
+    if (!ownerToken) return;
+    setIsResettingActivity(true);
+    setActivityResetNotice('');
+    try {
+      const res = await fetch('/api/owner/reset-activity', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        setOwnerToken(null);
+        setPinError('Sesi berakhir. Masukkan PIN owner lagi.');
+        return;
+      }
+      if (!res.ok || typeof data.resetAtMs !== 'number') {
+        setActivityResetNotice(data.error || 'Belum berhasil mereset aktivitas.');
+        return;
+      }
+
+      try {
+        await runTransaction(db, async (tx) => {
+          const counterRef = doc(db, 'owner_settings', 'daget_counter');
+          const activitySettingRef = doc(db, 'owner_settings', 'activity');
+          const counterSnap = await tx.get(counterRef);
+          const currentEpoch = counterSnap.exists() ? Number(counterSnap.data()?.epoch || 0) : 0;
+          const nextEpoch = Number.isInteger(currentEpoch) && currentEpoch >= 0 ? currentEpoch + 1 : 1;
+
+          if (counterSnap.exists()) {
+            tx.update(counterRef, {
+              count: 0,
+              epoch: nextEpoch,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            tx.set(counterRef, {
+              count: 0,
+              epoch: nextEpoch,
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          tx.set(activitySettingRef, {
+            resetAtMs: data.resetAtMs,
+            updatedAt: serverTimestamp(),
+          });
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, 'owner_settings/activity');
+      }
+
+      setConfirmingActivityReset(false);
+      setActivityResetNotice('Aktivitas direset! Link berikutnya mulai lagi dari /danakaget/daget01.');
+      window.setTimeout(() => setActivityResetNotice(''), 4500);
+    } catch (err) {
+      console.error('Reset activity failed:', err);
+      setActivityResetNotice('Belum berhasil mereset aktivitas.');
+    } finally {
+      setIsResettingActivity(false);
+    }
+  };
+
+  const handleCopyShieldLink = async (slug: string) => {
+    const url = `${window.location.origin}${buildShieldPath(slug)}`;
     try {
       await navigator.clipboard.writeText(url);
     } catch {
@@ -304,9 +397,9 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
       document.execCommand('copy');
       document.body.removeChild(textarea);
     }
-    setCopiedCode(code);
+    setCopiedCode(slug);
     window.setTimeout(() => {
-      setCopiedCode((prev) => (prev === code ? null : prev));
+      setCopiedCode((prev) => (prev === slug ? null : prev));
     }, 2000);
   };
 
@@ -315,6 +408,7 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
     setPinInput('');
     setPinError('');
     setConfirmingReset(false);
+    setConfirmingActivityReset(false);
   };
 
   return (
@@ -454,7 +548,7 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
               <div className="bg-white rounded-3xl border border-slate-200/90 p-5 shadow-[0_14px_34px_-22px_rgba(11,27,61,0.16)]">
                 <p className="text-xs font-semibold text-slate-500 mb-1.5">Total Tameng Dibuat</p>
                 <p className="font-mono tabular-nums text-3xl font-bold text-[#0B1B3D]">
-                  {totalCountAllTime ?? activities.length}
+                  {activityResetAtMs > 0 ? visibleActivities.length : (totalCountAllTime ?? visibleActivities.length)}
                 </p>
               </div>
               <div className="bg-white rounded-3xl border border-slate-200/90 p-5 shadow-[0_14px_34px_-22px_rgba(11,27,61,0.16)]">
@@ -588,27 +682,81 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
 
               {/* Live Activity Feed — Name + right WIB relative time, slot count below, shield link below */}
               <section className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/90 shadow-[0_20px_50px_-28px_rgba(11,27,61,0.16)] p-6">
-                <div className="flex items-center gap-2.5 mb-5">
-                  <Activity className="w-5 h-5 text-[#1D4ED8]" aria-hidden="true" />
-                  <h2 className="font-display font-extrabold text-xl text-[#0B1B3D]">
-                    Aktivitas Terbaru
-                  </h2>
+                <div className="flex items-center justify-between gap-3 mb-4">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Activity className="w-5 h-5 text-[#1D4ED8] shrink-0" aria-hidden="true" />
+                    <h2 className="font-display font-extrabold text-xl text-[#0B1B3D] truncate">
+                      Aktivitas Terbaru
+                    </h2>
+                  </div>
+
+                  {!confirmingActivityReset && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingActivityReset(true)}
+                      disabled={isResettingActivity}
+                      className="min-h-[38px] px-3 rounded-xl border border-red-200 bg-red-50 hover:bg-[#DC2626] hover:text-white text-[#DC2626] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                      Reset Aktivitas
+                    </button>
+                  )}
                 </div>
+
+                {confirmingActivityReset && (
+                  <div className="mb-4 rounded-2xl bg-red-50 border border-red-200 p-3.5 space-y-2.5">
+                    <p className="text-xs font-semibold text-[#991B1B]">
+                      Yakin reset aktivitas? Daftar aktivitas akan dikosongkan dan urutan link berikutnya otomatis mulai lagi dari <span className="font-mono font-bold">/danakaget/daget01</span>.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleResetActivity}
+                        disabled={isResettingActivity}
+                        className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-70"
+                      >
+                        {isResettingActivity ? 'Mereset...' : 'Ya, Reset'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingActivityReset(false)}
+                        disabled={isResettingActivity}
+                        className="flex-1 min-h-[38px] px-3 rounded-xl border border-slate-200 bg-white text-[#0B1B3D] text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {activityResetNotice && (
+                  <p role="status" className="mb-3 text-xs font-bold text-[#1D4ED8]">
+                    {activityResetNotice}
+                  </p>
+                )}
+
+                {activityResetAtMs > 0 && (
+                  <p className="mb-3 text-xs text-slate-500">
+                    Direset pada {formatClockWib(activityResetAtMs)} · Urutan link berikutnya kembali dari daget01
+                  </p>
+                )}
 
                 {loadingData && activities.length === 0 ? (
                   <div className="space-y-3">
                     <div className="h-20 rounded-2xl bg-slate-100 animate-pulse" />
                     <div className="h-20 rounded-2xl bg-slate-100 animate-pulse" />
                   </div>
-                ) : activities.length === 0 ? (
+                ) : visibleActivities.length === 0 ? (
                   <p className="text-sm text-slate-500 py-6 text-center">
-                    Belum ada aktivitas pembuatan tameng daget.
+                    {activityResetAtMs > 0
+                      ? 'Aktivitas telah direset — link baru berikutnya dimulai dari /danakaget/daget01.'
+                      : 'Belum ada aktivitas pembuatan tameng daget.'}
                   </p>
                 ) : (
                   <ul className="divide-y divide-slate-100 max-h-[560px] overflow-y-auto pr-1">
-                    {activities.map((item) => {
-                      const shieldUrl = `${window.location.origin}${buildShieldPath(item.code)}`;
-                      const isCopied = copiedCode === item.code;
+                    {visibleActivities.map((item) => {
+                      const shieldUrl = `${window.location.origin}${buildShieldPath(item.slug)}`;
+                      const isCopied = copiedCode === item.slug;
                       return (
                         <li key={item.id} className="py-4 space-y-1.5">
                           {/* Row 1: Creator Name (left) & relative time in WIB (right) */}
@@ -635,14 +783,14 @@ export function OwnerPage({ onNavigate }: OwnerPageProps) {
                           <div className="flex items-center justify-between gap-2 pt-0.5">
                             <button
                               type="button"
-                              onClick={() => onNavigate(buildShieldPath(item.code))}
+                              onClick={() => onNavigate(buildShieldPath(item.slug))}
                               className="font-mono text-xs sm:text-[13px] font-semibold text-[#1D4ED8] hover:underline truncate text-left cursor-pointer"
                             >
                               {shieldUrl}
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleCopyShieldLink(item.code)}
+                              onClick={() => handleCopyShieldLink(item.slug)}
                               aria-label="Salin link tameng"
                               className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 hover:border-[#1D4ED8] text-xs font-bold text-[#0B1B3D] inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
                             >
