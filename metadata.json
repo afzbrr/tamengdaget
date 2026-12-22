@@ -1,0 +1,6 @@
+{
+  "name": "TAMENG DAGET",
+  "description": "Lindungi link DANA Kaget dari bot auto claim dengan batas slot real-time, anti-claim ganda, dan pengalihan token sekali pakai tanpa captcha atau login.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

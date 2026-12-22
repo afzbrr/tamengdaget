@@ -1,0 +1,259 @@
+{
+  "entities": {
+    "Daget": {
+      "title": "Daget",
+      "description": "Publicly readable metadata for a protected DANA Kaget link. Never stores the plaintext DANA Kaget URL.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 16,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique short identifier for the shield link (/d/{code})."
+        },
+        "totalSlots": {
+          "type": "integer",
+          "description": "Total number of winners/slots configured by the creator (1 to 1000)."
+        },
+        "remainingSlots": {
+          "type": "integer",
+          "description": "Remaining available slots, atomically decremented by 1 per claim transaction."
+        },
+        "durationMinutes": {
+          "type": "integer",
+          "description": "Configured link lifetime in minutes (1 to 60)."
+        },
+        "expiresAtMs": {
+          "type": "integer",
+          "description": "Server-validated expiration timestamp in epoch milliseconds."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "empty"],
+          "description": "Current lifecycle status. Transitions permanently from active to empty when remainingSlots reaches 0."
+        },
+        "lastClaimId": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 device hash recorded atomically during the latest claim transaction."
+        },
+        "lastIpHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "Server-salted HMAC-SHA256 hash of requester IP recorded atomically during the latest claim transaction."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the shield link was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest claim transaction."
+        }
+      },
+      "required": [
+        "code",
+        "totalSlots",
+        "remainingSlots",
+        "durationMinutes",
+        "expiresAtMs",
+        "status",
+        "createdAt"
+      ]
+    },
+    "DagetVault": {
+      "title": "DagetVault",
+      "description": "Encrypted AES-256-GCM payload containing the original DANA Kaget link, isolated from the main claim status document.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 16,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Parent daget code."
+        },
+        "sealedUrl": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 2048,
+          "pattern": "^[A-Za-z0-9_.-]+$",
+          "description": "Server-encrypted AES-256-GCM envelope formatted as v1.<iv>.<tag>.<ciphertext>."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the encrypted target was sealed."
+        }
+      },
+      "required": ["code", "sealedUrl", "createdAt"]
+    },
+    "DagetClaim": {
+      "title": "DagetClaim",
+      "description": "Immutable claim receipt keyed by device fingerprint hash to block repeated claims from the same device.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 16,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Parent daget code."
+        },
+        "deviceHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 hash combining browser fingerprint and persistent localStorage device token."
+        },
+        "ipHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "Server-salted HMAC-SHA256 hash of requester IP address (no raw IP stored)."
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this device claimed the daget."
+        }
+      },
+      "required": ["code", "deviceHash", "ipHash", "claimedAt"]
+    },
+    "DagetIpClaim": {
+      "title": "DagetIpClaim",
+      "description": "Immutable claim receipt keyed by server-salted IP hash to block repeated claims from the same network.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 16,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Parent daget code."
+        },
+        "deviceHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "SHA-256 hash of the claiming device."
+        },
+        "ipHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "Server-salted HMAC-SHA256 hash of requester IP address."
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this IP hash claimed the daget."
+        }
+      },
+      "required": ["code", "deviceHash", "ipHash", "claimedAt"]
+    },
+    "OwnerActivity": {
+      "title": "OwnerActivity",
+      "description": "Owner-only activity log recording creator name, slot count, and timestamp when a new shield link is created.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 16,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Parent daget code."
+        },
+        "creatorName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9\\s._-]+$",
+          "description": "Display name entered by the creator when generating a shield link."
+        },
+        "creatorKey": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[a-z0-9._-]+$",
+          "description": "Lowercase normalized key used to group leaderboard entries."
+        },
+        "totalSlots": {
+          "type": "integer",
+          "description": "Total number of slots configured for this daget (1 to 1000)."
+        },
+        "durationMinutes": {
+          "type": "integer",
+          "description": "Configured link lifetime in minutes (1 to 60)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this shield link was created."
+        }
+      },
+      "required": [
+        "code",
+        "creatorName",
+        "creatorKey",
+        "totalSlots",
+        "durationMinutes",
+        "createdAt"
+      ]
+    },
+    "OwnerSettings": {
+      "title": "OwnerSettings",
+      "description": "Owner-only settings storing the leaderboard reset epoch timestamp.",
+      "type": "object",
+      "properties": {
+        "resetAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds timestamp after which leaderboard entries are counted."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the owner updated this setting."
+        }
+      },
+      "required": ["resetAtMs", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/dagets/{code}": {
+      "schema": { "$ref": "#/entities/Daget" },
+      "description": "Single-document read for live slot count and countdown. No collection listing allowed."
+    },
+    "/dagets/{code}/vault/{docId}": {
+      "schema": { "$ref": "#/entities/DagetVault" },
+      "description": "Isolated encrypted target document (docId must be 'target')."
+    },
+    "/dagets/{code}/claims/{deviceHash}": {
+      "schema": { "$ref": "#/entities/DagetClaim" },
+      "description": "Immutable per-device claim receipts enforced atomically alongside slot decrements."
+    },
+    "/dagets/{code}/ip_claims/{ipHash}": {
+      "schema": { "$ref": "#/entities/DagetIpClaim" },
+      "description": "Immutable per-IP-hash claim receipts enforced atomically alongside slot decrements."
+    },
+    "/owner_activity/{code}": {
+      "schema": { "$ref": "#/entities/OwnerActivity" },
+      "description": "Owner-only activity feed and leaderboard data source. Write-once atomically with /dagets/{code}."
+    },
+    "/owner_settings/{docId}": {
+      "schema": { "$ref": "#/entities/OwnerSettings" },
+      "description": "Owner-only settings document (docId must be 'leaderboard') controlling leaderboard reset."
+    }
+  }
+}

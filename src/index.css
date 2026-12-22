@@ -1,0 +1,92 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-navy-950: #07122a;
+  --color-navy-900: #0b1b3d;
+  --color-navy-800: #132a5c;
+  --color-shield-blue: #1d4ed8;
+  --color-shield-blue-hover: #1e40af;
+  --color-shield-red: #dc2626;
+  --color-shield-red-hover: #b91c1c;
+  --color-canvas: #f4f7fc;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #07122a;
+    color: #f8fafc;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    min-height: 100vh;
+    overflow-x: hidden;
+    background-color: #07122a;
+    background-image:
+      radial-gradient(ellipse 75% 50% at 15% 15%, rgba(29, 78, 216, 0.28), transparent 62%),
+      radial-gradient(ellipse 65% 48% at 88% 82%, rgba(220, 38, 38, 0.22), transparent 62%),
+      radial-gradient(ellipse 60% 40% at 82% 10%, rgba(220, 38, 38, 0.14), transparent 55%);
+  }
+
+  h1, h2, h3 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+.claim-protected {
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  -ms-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+}
+
+.claim-protected * {
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  -ms-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+}
+
+@keyframes spiderSway {
+  0%, 100% {
+    transform: rotate(-4deg);
+  }
+  50% {
+    transform: rotate(4deg);
+  }
+}
+
+.spider-sway {
+  transform-origin: top center;
+  animation: spiderSway 5.5s ease-in-out infinite;
+}
+
+@keyframes spiderBob {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(10px);
+  }
+}
+
+.spider-bob {
+  animation: spiderBob 4.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

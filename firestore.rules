@@ -1,0 +1,299 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidCode(code) {
+      return code is string
+        && code.size() >= 6
+        && code.size() <= 16
+        && code.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidHash(h) {
+      return h is string
+        && h.size() == 64
+        && h.matches('^[a-f0-9]+$');
+    }
+
+    function isValidOwnerActivity(data, code) {
+      return data.keys().hasAll([
+          'code',
+          'creatorName',
+          'creatorKey',
+          'totalSlots',
+          'durationMinutes',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'code',
+          'creatorName',
+          'creatorKey',
+          'totalSlots',
+          'durationMinutes',
+          'createdAt'
+        ])
+        && data.code is string
+        && data.code == code
+        && data.creatorName is string
+        && data.creatorName.size() >= 2
+        && data.creatorName.size() <= 40
+        && data.creatorName.matches('^[a-zA-Z0-9\\s._\\-]+$')
+        && data.creatorKey is string
+        && data.creatorKey.size() >= 2
+        && data.creatorKey.size() <= 40
+        && data.creatorKey.matches('^[a-z0-9._\\-]+$')
+        && data.totalSlots is int
+        && data.totalSlots >= 1
+        && data.totalSlots <= 1000
+        && data.durationMinutes is int
+        && data.durationMinutes >= 1
+        && data.durationMinutes <= 60
+        && data.createdAt is timestamp;
+    }
+
+    function isValidOwnerSettings(data) {
+      return data.keys().hasAll(['resetAtMs', 'updatedAt'])
+        && data.keys().hasOnly(['resetAtMs', 'updatedAt'])
+        && data.resetAtMs is int
+        && data.resetAtMs >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDaget(data, code) {
+      return data.keys().hasAll([
+          'code',
+          'totalSlots',
+          'remainingSlots',
+          'durationMinutes',
+          'expiresAtMs',
+          'status',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'code',
+          'totalSlots',
+          'remainingSlots',
+          'durationMinutes',
+          'expiresAtMs',
+          'status',
+          'lastClaimId',
+          'lastIpHash',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.code is string
+        && data.code == code
+        && data.code.size() >= 6
+        && data.code.size() <= 16
+        && data.totalSlots is int
+        && data.totalSlots >= 1
+        && data.totalSlots <= 1000
+        && data.remainingSlots is int
+        && data.remainingSlots >= 0
+        && data.remainingSlots <= data.totalSlots
+        && data.durationMinutes is int
+        && data.durationMinutes >= 1
+        && data.durationMinutes <= 60
+        && data.expiresAtMs is int
+        && data.status is string
+        && (data.status == 'active' || data.status == 'empty')
+        && data.createdAt is timestamp
+        && (!('lastClaimId' in data) || isValidHash(data.lastClaimId))
+        && (!('lastIpHash' in data) || isValidHash(data.lastIpHash))
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidVault(data, code) {
+      return data.keys().hasAll(['code', 'sealedUrl', 'createdAt'])
+        && data.keys().hasOnly(['code', 'sealedUrl', 'createdAt'])
+        && data.code is string
+        && data.code == code
+        && data.sealedUrl is string
+        && data.sealedUrl.size() >= 32
+        && data.sealedUrl.size() <= 2048
+        && data.sealedUrl.matches('^[A-Za-z0-9_\\.\\-]+$')
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClaim(data, code, deviceHash) {
+      return data.keys().hasAll(['code', 'deviceHash', 'ipHash', 'claimedAt'])
+        && data.keys().hasOnly(['code', 'deviceHash', 'ipHash', 'claimedAt'])
+        && data.code is string
+        && data.code == code
+        && isValidHash(data.deviceHash)
+        && data.deviceHash == deviceHash
+        && isValidHash(data.ipHash)
+        && data.claimedAt is timestamp;
+    }
+
+    function isValidIpClaim(data, code, ipHash) {
+      return data.keys().hasAll(['code', 'deviceHash', 'ipHash', 'claimedAt'])
+        && data.keys().hasOnly(['code', 'deviceHash', 'ipHash', 'claimedAt'])
+        && data.code is string
+        && data.code == code
+        && isValidHash(data.deviceHash)
+        && isValidHash(data.ipHash)
+        && data.ipHash == ipHash
+        && data.claimedAt is timestamp;
+    }
+
+    function isAtomicClaimUpdate(code) {
+      return existing().status == 'active'
+        && existing().remainingSlots > 0
+        && request.time.toMillis() < existing().expiresAtMs
+        && incoming().diff(existing()).affectedKeys().hasAll([
+            'remainingSlots',
+            'status',
+            'lastClaimId',
+            'lastIpHash',
+            'updatedAt'
+          ])
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+            'remainingSlots',
+            'status',
+            'lastClaimId',
+            'lastIpHash',
+            'updatedAt'
+          ])
+        && incoming().code == existing().code
+        && incoming().totalSlots == existing().totalSlots
+        && incoming().durationMinutes == existing().durationMinutes
+        && incoming().expiresAtMs == existing().expiresAtMs
+        && incoming().createdAt == existing().createdAt
+        && incoming().remainingSlots == existing().remainingSlots - 1
+        && (
+            (incoming().remainingSlots == 0 && incoming().status == 'empty')
+            || (incoming().remainingSlots > 0 && incoming().status == 'active')
+          )
+        && incoming().updatedAt == request.time
+        && isValidHash(incoming().lastClaimId)
+        && isValidHash(incoming().lastIpHash)
+        && !exists(/databases/$(database)/documents/dagets/$(code)/claims/$(incoming().lastClaimId))
+        && existsAfter(/databases/$(database)/documents/dagets/$(code)/claims/$(incoming().lastClaimId))
+        && !exists(/databases/$(database)/documents/dagets/$(code)/ip_claims/$(incoming().lastIpHash))
+        && existsAfter(/databases/$(database)/documents/dagets/$(code)/ip_claims/$(incoming().lastIpHash));
+    }
+
+    match /dagets/{code} {
+      allow get: if isValidCode(code);
+      allow list: if false;
+
+      allow create: if isValidCode(code)
+        && isValidDaget(incoming(), code)
+        && incoming().keys().hasOnly([
+            'code',
+            'totalSlots',
+            'remainingSlots',
+            'durationMinutes',
+            'expiresAtMs',
+            'status',
+            'createdAt'
+          ])
+        && incoming().remainingSlots == incoming().totalSlots
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().expiresAtMs > request.time.toMillis()
+        && incoming().expiresAtMs <= request.time.toMillis() + 86400000
+        && existsAfter(/databases/$(database)/documents/dagets/$(code)/vault/target)
+        && existsAfter(/databases/$(database)/documents/owner_activity/$(code));
+
+      allow update: if isValidCode(code)
+        && isValidDaget(incoming(), code)
+        && isAtomicClaimUpdate(code);
+
+      allow delete: if false;
+
+      match /vault/{docId} {
+        allow get: if isValidCode(code) && docId == 'target';
+        allow list: if false;
+
+        allow create: if isValidCode(code)
+          && docId == 'target'
+          && isValidVault(incoming(), code)
+          && incoming().createdAt == request.time
+          && !exists(/databases/$(database)/documents/dagets/$(code))
+          && existsAfter(/databases/$(database)/documents/dagets/$(code));
+
+        allow update, delete: if false;
+      }
+
+      match /claims/{deviceHash} {
+        allow get: if isValidCode(code) && isValidHash(deviceHash);
+        allow list: if false;
+
+        allow create: if isValidCode(code)
+          && isValidHash(deviceHash)
+          && isValidClaim(incoming(), code, deviceHash)
+          && incoming().claimedAt == request.time
+          && exists(/databases/$(database)/documents/dagets/$(code))
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots
+             == get(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots - 1
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastClaimId == deviceHash
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastIpHash == incoming().ipHash;
+
+        allow update, delete: if false;
+      }
+
+      match /ip_claims/{ipHash} {
+        allow get: if isValidCode(code) && isValidHash(ipHash);
+        allow list: if false;
+
+        allow create: if isValidCode(code)
+          && isValidHash(ipHash)
+          && isValidIpClaim(incoming(), code, ipHash)
+          && incoming().claimedAt == request.time
+          && exists(/databases/$(database)/documents/dagets/$(code))
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots
+             == get(/databases/$(database)/documents/dagets/$(code)).data.remainingSlots - 1
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastIpHash == ipHash
+          && getAfter(/databases/$(database)/documents/dagets/$(code)).data.lastClaimId == incoming().deviceHash;
+
+        allow update, delete: if false;
+      }
+    }
+
+    match /owner_activity/{code} {
+      // Strictly schema-validated metadata only (no DANA links, IPs, emails, or phones)
+      // Access is gated at the UI/API layer by the server-verified Owner PIN.
+      allow get: if isValidCode(code);
+      allow list: if true;
+
+      allow create: if isValidCode(code)
+        && isValidOwnerActivity(incoming(), code)
+        && incoming().createdAt == request.time
+        && !exists(/databases/$(database)/documents/dagets/$(code))
+        && existsAfter(/databases/$(database)/documents/dagets/$(code));
+
+      allow update, delete: if false;
+    }
+
+    match /owner_settings/{docId} {
+      allow get: if docId == 'leaderboard';
+      allow list: if false;
+
+      allow create: if docId == 'leaderboard'
+        && isValidOwnerSettings(incoming())
+        && incoming().updatedAt == request.time;
+
+      allow update: if docId == 'leaderboard'
+        && isValidOwnerSettings(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['resetAtMs', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+  }
+}
