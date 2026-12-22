@@ -519,9 +519,28 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
           return { status: 'ok' };
         });
       } catch (txErr) {
+        const errCode =
+          typeof txErr === 'object' && txErr !== null && 'code' in txErr
+            ? String((txErr as { code?: unknown }).code || '')
+            : '';
         const message = txErr instanceof Error ? txErr.message : '';
-        if (message.includes('permission-denied') || message.includes('PERMISSION_DENIED')) {
-          setClaimError('Slot baru saja berubah atau sudah habis. Muat ulang sebentar.');
+        if (
+          errCode === 'permission-denied' ||
+          message.includes('permission-denied') ||
+          message.includes('PERMISSION_DENIED')
+        ) {
+          console.error('Claim transaction denied:', errCode, message);
+          setClaimError('Slot baru saja berubah atau sudah habis. Coba ulangi sebentar lagi.');
+          return;
+        }
+        if (
+          errCode === 'aborted' ||
+          errCode === 'failed-precondition' ||
+          errCode === 'unavailable' ||
+          errCode === 'deadline-exceeded'
+        ) {
+          console.warn('Claim transaction transient error:', errCode, message);
+          setClaimError('Jaringan atau slot sedang ramai. Tekan CLAIM DAGET sekali lagi.');
           return;
         }
         handleFirestoreError(txErr, OperationType.WRITE, `dagets/${activeDocId}`);

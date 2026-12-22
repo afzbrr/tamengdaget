@@ -198,14 +198,7 @@ service cloud.firestore {
       return existing().status == 'active'
         && existing().remainingSlots > 0
         && request.time.toMillis() < existing().expiresAtMs
-        && incoming().diff(existing()).affectedKeys().hasAll([
-            'remainingSlots',
-            'status',
-            'lastClaimId',
-            'lastIpHash',
-            'lastHwHash',
-            'updatedAt'
-          ])
+        && incoming().diff(existing()).affectedKeys().hasAll(['remainingSlots'])
         && incoming().diff(existing()).affectedKeys().hasOnly([
             'remainingSlots',
             'status',
