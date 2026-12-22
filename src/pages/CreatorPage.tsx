@@ -10,10 +10,10 @@ import {
   DURATION_OPTIONS,
   generateShieldCode,
   isValidCreatorName,
-  isValidDanaKagetUrl,
   MAX_SLOTS,
   MIN_SLOTS,
   normalizeCreatorKey,
+  normalizeDanaKagetUrl,
   sanitizeCreatorName,
 } from '../lib/validation';
 
@@ -68,8 +68,8 @@ export function CreatorPage({ onNavigate }: CreatorPageProps) {
       return;
     }
 
-    const trimmedUrl = originalUrl.trim();
-    if (!isValidDanaKagetUrl(trimmedUrl)) {
+    const normalizedUrl = normalizeDanaKagetUrl(originalUrl);
+    if (!normalizedUrl) {
       setErrorMsg('Masukkan link DANA Kaget asli yang valid (contoh: https://link.dana.id/kaget?c=...).');
       return;
     }
@@ -95,13 +95,22 @@ export function CreatorPage({ onNavigate }: CreatorPageProps) {
         fetch('/api/seal-link', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ originalUrl: trimmedUrl }),
+          body: JSON.stringify({ originalUrl: normalizedUrl }),
         }),
       ]);
 
-      const sealData = await sealRes.json().catch(() => ({}));
+      const sealText = await sealRes.text();
+      let sealData: { sealedUrl?: string; error?: string } = {};
+      try {
+        sealData = JSON.parse(sealText);
+      } catch {
+        // Non-JSON response (e.g., proxy or server routing error)
+      }
       if (!sealRes.ok || typeof sealData.sealedUrl !== 'string') {
-        setErrorMsg(sealData.error || 'Gagal mengamankan link DANA Kaget.');
+        setErrorMsg(
+          sealData.error ||
+            `Gagal mengamankan link DANA Kaget (HTTP ${sealRes.status}). Coba ulangi sebentar.`,
+        );
         return;
       }
 

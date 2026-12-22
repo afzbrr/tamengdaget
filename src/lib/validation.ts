@@ -60,17 +60,32 @@ export function buildShareText(shieldUrl: string): string {
   return `${SHARE_TEMPLATE_LINE_1}\n${shieldUrl}`;
 }
 
-export function isValidDanaKagetUrl(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 1024) return false;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    return host === 'dana.id' || host.endsWith('.dana.id');
-  } catch {
-    return false;
+export function normalizeDanaKagetUrl(raw: string): string | null {
+  let cleaned = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (!cleaned || cleaned.length > 2048) return null;
+
+  const urlMatch = cleaned.match(/https?:\/\/[^\s<>'"]+/i);
+  if (urlMatch) {
+    cleaned = urlMatch[0];
+  } else if (/^(link\.dana\.id|m\.dana\.id|www\.dana\.id|dana\.id)\//i.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
   }
+
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'dana.id' || host.endsWith('.dana.id')) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidDanaKagetUrl(raw: string): boolean {
+  return normalizeDanaKagetUrl(raw) !== null;
 }
 
 export function generateShieldCode(length = 8): string {
