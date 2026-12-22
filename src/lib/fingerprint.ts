@@ -296,8 +296,7 @@ export function collectSilentBotSignals(
   const headless =
     /headlesschrome|phantomjs|puppeteer|playwright|selenium/i.test(ua) ||
     Boolean(win.callPhantom || win._phantom || nav.phantom || nav.__nightmare) ||
-    Boolean(win.__selenium_unwrapped || win.cdc_adoQpoasnfa76pfcZLmcfl_Array) ||
-    (window.outerWidth === 0 && window.outerHeight === 0);
+    Boolean(win.__selenium_unwrapped || win.cdc_adoQpoasnfa76pfcZLmcfl_Array);
 
   return {
     webdriver: nav.webdriver === true,

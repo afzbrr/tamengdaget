@@ -337,10 +337,23 @@ function getClientIp(req: IncomingMessage): string {
 
 function isLikelyBotRequest(req: IncomingMessage): boolean {
   const ua = getHeader(req, 'user-agent');
-  if (!ua || ua.length < 15) return true;
+  if (!ua || ua.length < 12) return true;
   if (BOT_UA_PATTERNS.some((re) => re.test(ua))) return true;
-  if (!getHeader(req, 'accept-language')) return true;
   return false;
+}
+
+function isSameOriginIfPresent(req: IncomingMessage): boolean {
+  const origin = getHeader(req, 'origin');
+  if (!origin) return true;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const rawHost = getHeader(req, 'x-forwarded-host') || getHeader(req, 'host');
+    const reqHost = rawHost.split(',')[0].trim().toLowerCase();
+    if (!reqHost) return true;
+    return originHost === reqHost;
+  } catch {
+    return false;
+  }
 }
 
 function checkRateLimit(bucketKey: string, maxRequests: number, windowMs: number): boolean {
@@ -567,8 +580,7 @@ export default async function handler(
       return;
     }
 
-    const secFetchSite = getHeader(req, 'sec-fetch-site').toLowerCase();
-    if (secFetchSite && secFetchSite !== 'same-origin') {
+    if (!isSameOriginIfPresent(req)) {
       sendJson(res, 403, { error: 'Akses lintas situs tidak diizinkan.' });
       return;
     }
@@ -593,14 +605,25 @@ export default async function handler(
     }
 
     const verifiedMeta = verifyMetaToken(metaToken);
-    if (!verifiedMeta || verifiedMeta.ipHash !== reqIpHash) {
-      sendJson(res, 403, { error: 'Permintaan tidak dapat diverifikasi.' });
+    if (!verifiedMeta) {
+      sendJson(res, 403, { error: 'Sesi verifikasi kedaluwarsa. Muat ulang halaman lalu coba lagi.' });
+      return;
+    }
+
+    const rawDid = parseCookieHeader(req, 'td_did');
+    const currentDidHash = rawDid ? hmacHex(IP_HASH_SALT, `did:${rawDid}`) : '';
+    const ipMatches = verifiedMeta.ipHash === reqIpHash;
+    const didMatches = Boolean(currentDidHash && currentDidHash === verifiedMeta.serverDidHash);
+
+    // Allow 5G/cellular IP shifts when the signed HttpOnly device cookie matches the same phone
+    if (!ipMatches && !didMatches) {
+      sendJson(res, 403, { error: 'Sesi jaringan berubah. Muat ulang halaman lalu coba lagi.' });
       return;
     }
 
     // Reject replayed metaToken nonces
     if (usedMetaNonces.has(verifiedMeta.nonce)) {
-      sendJson(res, 403, { error: 'Token verifikasi sudah digunakan.' });
+      sendJson(res, 403, { error: 'Token verifikasi sudah digunakan. Muat ulang halaman.' });
       return;
     }
 
@@ -611,24 +634,13 @@ export default async function handler(
       return;
     }
 
-    // Check HttpOnly cookie matches when browser sent one
-    const rawDid = parseCookieHeader(req, 'td_did');
-    const currentDidHash = rawDid ? hmacHex(IP_HASH_SALT, `did:${rawDid}`) : '';
-    if (currentDidHash && currentDidHash !== verifiedMeta.serverDidHash) {
-      sendJson(res, 403, { error: 'Sesi perangkat tidak cocok.' });
-      return;
-    }
-
     const signals = (botSignals && typeof botSignals === 'object'
       ? botSignals
       : {}) as Record<string, unknown>;
     const clientIsTrusted = signals.isTrusted === true;
     const webdriverFlag = signals.webdriver === true;
     const headlessFlag = signals.headless === true;
-    const pageVisible = signals.pageVisible === true;
     const honeypotTriggered = signals.honeypotTriggered === true;
-    const pointerInsideButton = signals.pointerInsideButton === true;
-    const hasPointerCoords = signals.hasPointerCoords === true;
     const dwellMs = typeof signals.dwellMs === 'number' ? signals.dwellMs : 0;
 
     if (
@@ -636,10 +648,7 @@ export default async function handler(
       webdriverFlag ||
       headlessFlag ||
       !clientIsTrusted ||
-      !pageVisible ||
       honeypotTriggered ||
-      !pointerInsideButton ||
-      !hasPointerCoords ||
       dwellMs < 1800
     ) {
       sendJson(res, 403, { error: 'Akses otomatis tidak diizinkan.' });
@@ -751,7 +760,8 @@ export default async function handler(
     const ipMatches = typeof parsed.ip === 'string' && parsed.ip === reqIpHash;
     const didMatches = Boolean(reqDidHash && typeof parsed.dd === 'string' && parsed.dd === reqDidHash);
 
-    if (!uaMatches || (!ipMatches && !didMatches)) {
+    // Prevent forwarding /r/:token to remote bots while staying resilient to mobile 5G IP flips or WebView cookie isolation
+    if ((!ipMatches && !didMatches) || (!uaMatches && !didMatches)) {
       sendHtml(
         res,
         410,

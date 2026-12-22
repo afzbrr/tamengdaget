@@ -317,7 +317,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
       const pressDurationMs =
         pointerDownAtRef.current > 0 ? Math.max(0, Date.now() - pointerDownAtRef.current) : 0;
 
-      // 2. Invisible browser humanity check (zero captcha, zero PIN)
+      // 2. Invisible browser humanity check (compatible with all social app WebViews / Custom Tabs)
       const botSignals = collectSilentBotSignals(event.nativeEvent.isTrusted, mountTimeRef.current, {
         pointerInsideButton,
         hasPointerCoords,
@@ -328,10 +328,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
         botSignals.webdriver ||
         botSignals.headless ||
         !botSignals.isTrusted ||
-        !botSignals.pageVisible ||
         botSignals.honeypotTriggered ||
-        !botSignals.pointerInsideButton ||
-        !botSignals.hasPointerCoords ||
         botSignals.dwellMs < 1800
       ) {
         setIsBlocked(true);
@@ -408,11 +405,31 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
 
       const redirectData = await redirectRes.json().catch(() => ({}));
       if (!redirectRes.ok || typeof redirectData.redirectPath !== 'string') {
-        if (redirectRes.status === 403 && typeof redirectData.error === 'string' && redirectData.error.includes('tunggu')) {
-          setClaimError(redirectData.error);
+        const serverErr = typeof redirectData.error === 'string' ? redirectData.error : '';
+        if (redirectRes.status === 403 && serverErr.includes('otomatis')) {
+          setIsBlocked(true);
           return;
         }
-        setIsBlocked(true);
+        // For transient network, rate limit, or session/IP refresh errors, let real users retry smoothly
+        if (
+          redirectRes.status === 403 &&
+          (serverErr.includes('Sesi') || serverErr.includes('Token') || serverErr.includes('jaringan'))
+        ) {
+          const refreshRes = await fetch('/api/client-meta', {
+            cache: 'no-store',
+            credentials: 'same-origin',
+          }).catch(() => null);
+          if (refreshRes && refreshRes.ok) {
+            const refreshed = (await refreshRes.json()) as MetaPayload;
+            if (refreshed && typeof refreshed.ipHash === 'string') {
+              metaRef.current = refreshed;
+              metaReceivedAtRef.current = Date.now();
+            }
+          }
+          setClaimError('Sesi diperbarui. Tekan tombol CLAIM DAGET sekali lagi.');
+          return;
+        }
+        setClaimError(serverErr || 'Gagal memproses sebentar. Coba tekan CLAIM DAGET lagi.');
         return;
       }
 
@@ -688,7 +705,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
                 </p>
               )}
 
-              {/* Invisible honeypot trap for blind DOM auto-click bots */}
+              {/* Invisible honeypot trap — strictly unreachable by human fingers, triggered only by blind JS auto-click bots */}
               <button
                 type="button"
                 aria-hidden="true"
@@ -697,7 +714,7 @@ export function ClaimPage({ code, onNavigate }: ClaimPageProps) {
                   honeypotTriggeredRef.current = true;
                   setIsBlocked(true);
                 }}
-                className="sr-only pointer-events-auto"
+                className="fixed -left-[9999px] -top-[9999px] w-px h-px opacity-0 pointer-events-none overflow-hidden"
               >
                 Claim DANA Kaget Cepat
               </button>
